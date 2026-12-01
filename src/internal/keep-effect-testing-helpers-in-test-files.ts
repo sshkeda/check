@@ -1,6 +1,8 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+import { isReportedAsAReExport } from "./ban-re-exports.ts";
 import {
   importedExpression,
   importsEmptyBraces,
@@ -24,38 +26,16 @@ const effectPathOf = (source: string) => {
   return isScopedEffectPackage ? [`${first}${PATH_SEPARATOR}${second}`, ...rest] : undefined;
 };
 
-export const EFFECT_TESTING_MODULES: ReadonlySet<string> = new Set([
-  "effect/ai/McpTest",
-  "effect/cluster/TestRunner",
-  "effect/http-api/HttpApiTest",
-  "effect/rpc/RpcTest",
-  "effect/testing",
-  "effect/testing/TestClock",
-  "effect/testing/TestConsole",
-  "effect/testing/TestSchema",
-]);
-
-const EFFECT_TESTING_EXPORTS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ["@effect/platform-bun/BunHttpServer", new Set(["layerTest"])],
-  ["effect/Layer", new Set(["PartialEffectful", "mock"])],
-  ["effect/cluster/Entity", new Set(["makeTestClient"])],
-  [
-    "effect/graphql/GraphQLClient",
-    new Set(["TestCallOptions", "TestHandler", "TestHandlers", "layerTest", "makeTest"]),
-  ],
-  ["effect/http/HttpServer", new Set(["layerServices", "layerTestClient", "makeTestClient"])],
-]);
-
 const testingHelperAt = (effectPath: readonly string[]) =>
   effectPath
     .flatMap((segment, index) => {
       const modulePath = effectPath.slice(0, index + 1).join(PATH_SEPARATOR);
-      if (EFFECT_TESTING_MODULES.has(modulePath)) {
+      if (RULE_REGISTRY.testingHelpers.modules.has(modulePath)) {
         return [modulePath];
       }
       const member = effectPath[index + 1];
       const isTestingExportOfModule =
-        member !== undefined && EFFECT_TESTING_EXPORTS.get(modulePath)?.has(member);
+        member !== undefined && RULE_REGISTRY.testingHelpers.members.get(modulePath)?.has(member);
       return isTestingExportOfModule === true ? [`${segment}.${member}`] : [];
     })
     .at(0);
@@ -66,12 +46,7 @@ const effectPathOfImported = (imported: ReturnType<typeof importedExpression>) =
 };
 
 export const noTestingHelpers = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      testingHelper: "uses Effect's testing helper {{helper}} outside a test file",
-    },
-  },
+  meta: RULE_REGISTRY.testingHelpers.meta,
   create(context) {
     const report = (node: ESTree.Node, helper: string) => {
       context.report({ node, messageId: "testingHelper", data: { helper } });
@@ -130,6 +105,33 @@ export const noTestingHelpers = defineRule({
               : [],
           ),
         );
+      },
+      ExportNamedDeclaration(declaration) {
+        if (declaration.source === null) {
+          return;
+        }
+        if (isReportedAsAReExport(declaration, context.filename)) {
+          return;
+        }
+        checkModule(
+          declaration.source,
+          declaration.specifiers.map((specifier) => ({
+            node: specifier,
+            name: moduleExportName(specifier.local),
+          })),
+        );
+      },
+      ExportAllDeclaration(declaration) {
+        if (isReportedAsAReExport(declaration, context.filename)) {
+          return;
+        }
+        const source = declaration.source;
+        const member = RULE_REGISTRY.testingHelpers.members
+          .get(source.value)
+          ?.values()
+          .next().value;
+        const exportedMembers = member === undefined ? [] : [{ node: source, name: member }];
+        checkModule(source, exportedMembers);
       },
       MemberExpression(expression) {
         const object = effectPathOfExpression(expression.object);

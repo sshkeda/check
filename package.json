@@ -1,6 +1,6 @@
 {
   "name": "@sshkeda/check",
-  "version": "4.5.2",
+  "version": "5.0.0",
   "homepage": "https://github.com/sshkeda/check#readme",
   "bugs": {
     "url": "https://github.com/sshkeda/check/issues"
@@ -20,29 +20,34 @@
   ],
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.ts"
+    }
   },
   "publishConfig": {
     "access": "public",
     "registry": "https://registry.npmjs.org"
   },
   "dependencies": {
-    "@effect/platform-bun": "4.1.0",
-    "@effect/tsgo": "0.67.4",
-    "@oxlint/plugins": "1.88.0",
-    "@sshkeda/task": "3.1.0",
-    "oxc-parser": "0.153.0",
+    "@effect/platform-bun": "4.1.5",
+    "@effect/tsgo": "0.73.4",
+    "@oxlint/plugins": "1.95.0",
+    "@sshkeda/task": "4.0.0",
+    "oxc-parser": "0.160.0",
     "oxc-resolver": "11.24.2",
-    "oxlint": "1.88.0",
-    "oxlint-tsgolint": "7.0.2005",
+    "oxlint": "1.95.0",
+    "oxlint-tsgolint": "7.0.2008",
     "typescript": "7.0.2"
   },
   "devDependencies": {
-    "@types/bun": "1.4.3",
-    "effect": "4.1.0"
+    "@types/bun": "1.4.5",
+    "@types/fs-extra": "11.0.4",
+    "effect": "4.1.5",
+    "fs-extra": "11.3.2"
   },
   "peerDependencies": {
-    "effect": "^4.1.0"
+    "effect": "^4.1.5"
   },
   "engines": {
     "bun": ">=1.4.4"

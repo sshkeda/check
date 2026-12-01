@@ -338,7 +338,7 @@ const LINE_BREAKS = /\r\n|[\n\r]/gu;
 const LINE_BREAK = String.raw`\n`;
 
 export const textOnOneLine = (node: ESTree.Node, sourceCode: SourceCode) =>
-  sourceCode.getText(node).replace(LINE_BREAKS, LINE_BREAK);
+  sourceCode.getText(node).replaceAll(LINE_BREAKS, LINE_BREAK);
 
 const rootOfStaticMembers = (node: ESTree.Node): ESTree.Node | undefined => {
   if (node.type !== "MemberExpression") {

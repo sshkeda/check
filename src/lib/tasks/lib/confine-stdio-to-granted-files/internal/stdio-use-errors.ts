@@ -1,38 +1,44 @@
 import { Schema } from "effect";
 
-import {
-  READS_CONFIG,
-  unusedGrantMessage,
-  WRITES_TO_THE_TERMINAL,
-} from "../../../../../shared/bans-each-permission-lifts.ts";
 import { listedViolations } from "../../../../../shared/format-reported-failures.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+
+const { arguments: argumentsRule, terminal } = RULE_REGISTRY.stdio.typedUses;
+
+const terminalMember = Schema.Literals(terminal.members);
+export const isTerminalStdioMember = Schema.is(terminalMember);
+
+export const STDIO_PERMISSION = Schema.Literals(
+  Object.values(RULE_REGISTRY.stdio.typedUses).map(({ permission }) => permission),
+);
 
 export class StdioArgumentsReadWithoutGrant extends Schema.TaggedError<StdioArgumentsReadWithoutGrant>()(
-  "StdioArgumentsReadWithoutGrant",
+  argumentsRule.outputTag,
   { location: Schema.String },
 ) {
   public override get message() {
-    return "Stdio.args reads configuration";
+    return argumentsRule.message;
   }
 }
 
 export class StdioTerminalWriteWithoutGrant extends Schema.TaggedError<StdioTerminalWriteWithoutGrant>()(
-  "StdioTerminalWriteWithoutGrant",
-  { location: Schema.String, member: Schema.Literals(["stdout", "stderr"]) },
+  terminal.outputTag,
+  { location: Schema.String, member: terminalMember },
 ) {
   public override get message() {
-    return `Stdio.${this.member} writes to the terminal`;
+    return terminal.message(this.member);
   }
 }
 
-export const STDIO_PERMISSION = Schema.Literals([READS_CONFIG, WRITES_TO_THE_TERMINAL]);
-
-export class GrantNothingUses extends Schema.TaggedError<GrantNothingUses>()("GrantNothingUses", {
-  location: Schema.String,
-  permission: STDIO_PERMISSION,
-}) {
+export class GrantNothingUses extends Schema.TaggedError<GrantNothingUses>()(
+  RULE_REGISTRY.stdio.unusedGrant.outputTag,
+  {
+    location: Schema.String,
+    permission: STDIO_PERMISSION,
+  },
+) {
   public override get message() {
-    return unusedGrantMessage(this.permission);
+    return RULE_REGISTRY.stdio.unusedGrant.message(this.permission);
   }
 }
 

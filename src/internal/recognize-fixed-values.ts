@@ -1,6 +1,7 @@
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
 import { stepOf } from "./follow-the-steps-applied-to-an-effect.ts";
+import { isForeignPipeCall } from "./read-typed-lint-evidence.ts";
 import {
   constantValue,
   effectModuleOperation,
@@ -145,7 +146,17 @@ const isFixedOptionOrResult = (call: ESTree.CallExpression, sourceCode: SourceCo
   return isNone || wrapsOneValue;
 };
 
-const isImmutableByNature = (value: ESTree.Node, sourceCode: SourceCode): boolean => {
+const VALUE_THAT_HOLDS_ITSELF_ADDS_NOTHING = true;
+
+const isImmutableByNature = (
+  value: ESTree.Node,
+  sourceCode: SourceCode,
+  visiting: ReadonlySet<ESTree.Node> = new Set(),
+): boolean => {
+  if (visiting.has(value)) {
+    return VALUE_THAT_HOLDS_ITSELF_ADDS_NOTHING;
+  }
+  const inside = new Set(visiting).add(value);
   if (value.type === "Literal") {
     return typeof value.value !== "object" || value.value === null;
   }
@@ -158,7 +169,7 @@ const isImmutableByNature = (value: ESTree.Node, sourceCode: SourceCode): boolea
   if (value.type === "UnaryExpression") {
     return (
       SIGN_OPERATORS.has(value.operator) &&
-      isImmutableByNature(constantValue(value.argument, sourceCode), sourceCode)
+      isImmutableByNature(constantValue(value.argument, sourceCode), sourceCode, inside)
     );
   }
   if (value.type !== "CallExpression") {
@@ -173,7 +184,7 @@ const isImmutableByNature = (value: ESTree.Node, sourceCode: SourceCode): boolea
     value.arguments.every(
       (argument) =>
         argument.type !== "SpreadElement" &&
-        isImmutableByNature(constantValue(argument, sourceCode), sourceCode),
+        isImmutableByNature(constantValue(argument, sourceCode), sourceCode, inside),
     )
   );
 };
@@ -187,18 +198,25 @@ const valueOfAnUnchangeableBinding = (node: ESTree.Node, sourceCode: SourceCode)
   return isResolvable ? value : unwrappedExpression(node);
 };
 
-export const isFixedValue = (node: ESTree.Node, sourceCode: SourceCode): boolean => {
+export const isFixedValue = (
+  node: ESTree.Node,
+  sourceCode: SourceCode,
+  visiting: ReadonlySet<ESTree.Node> = new Set(),
+): boolean => {
   const value = valueOfAnUnchangeableBinding(node, sourceCode);
+  if (visiting.has(value)) {
+    return VALUE_THAT_HOLDS_ITSELF_ADDS_NOTHING;
+  }
+  const inside = new Set(visiting).add(value);
+  const isFixedPart = (part: ESTree.Node) => isFixedValue(part, sourceCode, inside);
   const areFixedArguments = (callArguments: readonly ESTree.Node[]) =>
-    callArguments.every(
-      (argument) => argument.type !== "SpreadElement" && isFixedValue(argument, sourceCode),
-    );
+    callArguments.every((argument) => argument.type !== "SpreadElement" && isFixedPart(argument));
   const isFixedProperty = (property: ESTree.Node) =>
     property.type === "Property" &&
     !property.computed &&
     !property.method &&
     property.kind === "init" &&
-    isFixedValue(property.value, sourceCode);
+    isFixedPart(property.value);
   if (value.type === "Literal") {
     return typeof value.value !== "object" || value.value === null;
   }
@@ -209,12 +227,11 @@ export const isFixedValue = (node: ESTree.Node, sourceCode: SourceCode): boolean
     return isGlobalReference(value, sourceCode, "undefined");
   }
   if (value.type === "UnaryExpression") {
-    return SIGN_OPERATORS.has(value.operator) && isFixedValue(value.argument, sourceCode);
+    return SIGN_OPERATORS.has(value.operator) && isFixedPart(value.argument);
   }
   if (value.type === "ArrayExpression") {
     return value.elements.every(
-      (element) =>
-        element !== null && element.type !== "SpreadElement" && isFixedValue(element, sourceCode),
+      (element) => element !== null && element.type !== "SpreadElement" && isFixedPart(element),
     );
   }
   if (value.type === "ObjectExpression") {
@@ -276,7 +293,10 @@ const fixedValueOfEffectCall = (
   sourceCode: SourceCode,
 ): ESTree.Node | undefined => {
   const { callee, arguments: callArguments } = call;
-  const isPipeMethod = callee.type === "MemberExpression" && memberName(callee) === PIPE;
+  const isPipeMethod =
+    callee.type === "MemberExpression" &&
+    memberName(callee) === PIPE &&
+    !isForeignPipeCall(call, sourceCode);
   if (isPipeMethod) {
     return fixedValueAfterTheLastStep(callArguments, sourceCode);
   }

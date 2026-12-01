@@ -3,272 +3,304 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect, FileSystem, Path } from "effect";
 
+import { checkOutput, STRICT_COMPILER_OPTIONS } from "../shared/check-output.ts";
 import {
-  findIndexReExportViolations,
-  indexReExportJudgmentsOf,
-} from "../../src/lib/tasks/lib/judge-index-re-exports/internal/find-index-re-export-violations.ts";
-import { moduleResolverFor } from "../../src/lib/tasks/shared/create-the-module-resolver.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { ProjectQueryCachesLive } from "../../src/lib/tasks/shared/provide-project-query-caches.ts";
-import {
+  FORMAT_CONFIG_TEXT,
+  lintConfigSource,
   makeProject,
-  NO_PERMISSIONS,
-  OWNER_WRITES_EVERYONE_READS,
   writtenFiles,
 } from "../shared/checked-project.ts";
-import { ruleTestWith } from "../shared/rule-test.ts";
+import { nestedCheckFiles } from "../shared/nested-check-files.ts";
 
-const ruleTest = ruleTestWith(({ reported, expected }) => {
-  expect(reported).toMatchObject(expected);
-});
+const RUN = "export const run = 1;\n";
+const OWN_FORMAT_CONFIG =
+  'import { FORMAT_CONFIG } from "@sshkeda/check"; export default FORMAT_CONFIG;';
 
-const judgedCase = (reExportCase: {
-  readonly code: string;
-  readonly filename: string;
-  readonly errors?: readonly { readonly message: string }[];
-}) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    yield* fileSystem.makeDirectory(path.dirname(reExportCase.filename), { recursive: true });
-    yield* fileSystem.writeFileString(reExportCase.filename, reExportCase.code);
-    const judgments = yield* indexReExportJudgmentsOf(reExportCase.filename, reExportCase.code);
-    return {
-      reported: {
-        code: reExportCase.code,
-        filename: reExportCase.filename,
-        messages: judgments.map(({ judgment }) => judgment),
+const SYNTAX_FILES = {
+  "src/forms/case-0/case.ts": "export const VALUE = 1;",
+  "src/forms/case-1/case.ts": "const VALUE = 1; export { VALUE };",
+  "src/forms/case-2/case.ts": "const VALUE = 1; export { VALUE as RENAMED };",
+  "src/forms/case-3/case.ts": "export default function run() {}",
+  "src/forms/case-4/case.ts": "const run = () => 1; export default run;",
+  "src/forms/case-5/case.ts": 'import { make } from "./make.ts"; export const run = () => make();',
+  "src/forms/case-6/case.ts":
+    'import { LIMIT } from "./limits.ts"; export const DOUBLE_LIMIT = LIMIT * 2;',
+  "src/forms/case-7/case.ts":
+    'import type { Shape } from "./shape.ts"; export const read = (shape: Shape) => shape;',
+  "src/forms/case-8/case.ts":
+    'import * as values from "./values.ts"; export const FIRST = values.list[0];',
+  "src/forms/case-9/case.ts": 'import { make } from "./make.ts"; export default make();',
+  "src/forms/case-10/case.ts": "import Shapes = Geometry.Shapes;",
+  "src/forms/case-11/case.ts": "export import Shapes = Geometry.Shapes;",
+  "src/forms/case-12/case.ts":
+    'import { run } from "./internal/task.ts"; export const start = run;',
+  "src/forms/case-13/case.ts": 'import { VALUE } from "./values.ts"; export const ALIAS = VALUE;',
+  "src/forms/case-14/case.ts":
+    'import * as values from "./values.ts"; export const VALUES = values;',
+  "src/forms/case-15/task.ts": 'export { run } from "./internal/task.ts";',
+  "src/forms/case-16/index.ts": 'export * from "./internal/task.ts";',
+  "src/forms/case-17/task.ts": 'export * as task from "./internal/task.ts";',
+  "src/forms/case-18/index.ts": 'export import task = require("./internal/task.ts");',
+  "src/forms/case-19/index.ts": "const run = () => 1; export = run;",
+  "src/forms/case-20/case.ts": 'export { VALUE } from "./values.ts";',
+  "src/forms/case-21/case.ts": 'export type { Shape } from "./shape.ts";',
+  "src/forms/case-22/case.ts": 'export * from "./values.ts";',
+  "src/forms/case-23/case.ts": 'export * as values from "./values.ts";',
+  "src/forms/case-24/case.ts": 'import { VALUE } from "./values.ts"; export { VALUE };',
+  "src/forms/case-25/case.ts":
+    'import { VALUE as SOURCE } from "./values.ts"; export { SOURCE as VALUE };',
+  "src/forms/case-26/case.ts": 'import type { Shape } from "./shape.ts"; export type { Shape };',
+  "src/forms/case-27/case.ts": 'import * as values from "./values.ts"; export { values };',
+  "src/forms/case-28/case.ts": 'import run from "./run.ts"; export default run;',
+  "src/forms/case-29/case.ts":
+    'import * as values from "./values.ts"; export default values.VALUE;',
+  "src/forms/case-30/case.ts":
+    'import * as values from "./values.ts"; export default values["VALUE"];',
+  "src/forms/case-31/case.ts": 'export import values = require("./values");',
+  "src/forms/case-32/case.ts": "const run = () => 1; export = run;",
+  "scripts/case-0.ts": 'import { check } from "./internal/start-check.ts"; export default check;',
+  "scripts/case-1.ts":
+    'import * as tasks from "./internal/start-check.ts"; export default tasks.check;',
+  "scripts/case-2.ts":
+    'import { check } from "./internal/start-check.ts"; const ci = check; export default ci;',
+  "scripts/case-3.ts": 'import { check } from "./internal/start-check.ts"; export { check };',
+  "scripts/case-4.ts": 'export { check } from "./internal/start-check.ts";',
+  "scripts/case-5.ts": 'export * from "./internal/start-check.ts";',
+  "scripts/case-6.ts":
+    'import { check } from "./internal/start-check.ts"; export const ci = check;',
+  "src/members/case-0/case.ts": 'import tools = require("./tools.ts"); export { tools };',
+  "src/members/case-1/case.ts":
+    'import { make } from "./make.ts"; export const run = (make: () => number) => make;',
+  "src/members/case-2/case.ts": 'import * as ns from "./ns.ts"; export default ns.run;',
+  "src/members/case-3/case.ts": 'import { NAMES } from "./names.ts"; export default NAMES.length;',
+  "src/members/case-4/case.ts": 'import { Effect } from "effect"; export default Effect.void;',
+  "src/members/case-5/case.ts": 'import tools from "./tools.ts"; export default tools["run"];',
+  "src/members/case-6/case.ts":
+    'import { data } from "./data.ts"; export default data.items.length;',
+  "src/members/case-7/case.ts":
+    'import * as values from "./values.ts"; export default values.group.VALUE;',
+  "src/initializers/case-0/case.ts":
+    'import * as ns from "./ns.ts"; export const { run = fallback } = ns;',
+  "src/initializers/case-1/case.ts":
+    'import * as ns from "./ns.ts"; export const { [key]: run, ...rest } = ns;',
+  "src/initializers/case-2/case.ts":
+    'import { Schema } from "effect"; export const Id = Schema.String.pipe(Schema.brand("Id"));',
+  "src/initializers/case-3/case.ts": 'import * as ns from "./ns.ts"; export import sub = ns.sub;',
+  "src/initializers/case-4/case.ts": 'import { run } from "./run.ts"; export const started = run;',
+  "src/initializers/case-5/case.ts": 'import { run } from "./run.ts"; export let started = run;',
+  "src/initializers/case-6/case.ts":
+    'import * as ns from "./ns.ts"; export const started = ns.run, stopped = ns["stop"];',
+  "src/initializers/case-7/case.ts":
+    'import * as Schema from "effect/Schema"; export const Id = Schema.String;',
+  "src/initializers/case-8/case.ts":
+    'import { Schema } from "effect"; export const Id = Schema.String;',
+  "src/initializers/case-9/case.ts": 'import { run } from "./run.ts"; export { run as started };',
+  "src/initializers/case-10/case.ts":
+    'import { handler } from "./handler.ts"; export const GET = handler satisfies (request: Request) => Response;',
+  "src/initializers/case-11/case.ts":
+    'import * as ns from "./ns.ts"; export const started = ns.run as () => void;',
+  "src/initializers/case-12/case.ts":
+    'import { handler } from "./handler.ts"; export default handler satisfies Handler;',
+  "src/initializers/case-13/case.ts":
+    'import { handler } from "./handler.ts"; const GET = handler; export { GET };',
+  "src/initializers/case-14/case.ts":
+    'import * as ns from "./ns.ts"; const run = ns.run; export default run;',
+  "src/initializers/case-15/case.ts":
+    'import { handler } from "./handler.ts"; const first = handler; export const GET = first;',
+  "src/initializers/case-16/case.ts":
+    'import * as ns from "./ns.ts"; export const started = ns.group.run;',
+  "src/initializers/case-17/case.ts":
+    'import * as ns from "./ns.ts"; export const { run, stop: halt } = ns;',
+  "src/initializers/case-18/case.ts":
+    'import { TOOLS } from "./tools.ts"; export const { loud: { shout } } = TOOLS.groups;',
+  "src/initializers/case-19/case.ts":
+    'import { config } from "./config.ts"; export const { "a-b": VALUE } = config;',
+  "src/initializers/case-20/case.ts": 'export import values = require("./values.ts");',
+  "src/keys/case-0/case.ts":
+    'import { LIST } from "./list.ts"; const index = 0; export const FIRST = LIST[index];',
+  "src/keys/case-1/case.ts": `import * as ns from "./ns.ts"; const key = "run"; export default ns[\`\${key}\`];`,
+  "src/keys/case-2/case.ts": 'import { LIST } from "./list.ts"; export const [FIRST] = LIST;',
+  "src/keys/case-3/case.ts": 'import * as ns from "./ns.ts"; export default ns[+1n];',
+  "src/keys/case-4/case.ts": 'import * as ns from "./ns.ts"; export default ns[0];',
+  "src/keys/case-5/case.ts": 'import * as ns from "./ns.ts"; export default ns[1];',
+  "src/keys/case-6/case.ts":
+    'import * as ns from "./ns.ts"; export default ns[99999999999999999999];',
+  "src/keys/case-7/case.ts": 'import * as ns from "./ns.ts"; export default ns[ 1e21 ];',
+  "src/keys/case-8/case.ts": 'import * as ns from "./ns.ts"; export default ns[0x10];',
+  "src/keys/case-9/case.ts": 'import * as ns from "./ns.ts"; export default ns[1n];',
+  "src/keys/case-10/case.ts": 'import * as ns from "./ns.ts"; export default ns[-1];',
+  "src/keys/case-11/case.ts": 'import * as ns from "./ns.ts"; export default ns[+1];',
+  "src/keys/case-12/case.ts": 'import * as ns from "./ns.ts"; export default ns[-1n];',
+  "src/keys/case-13/case.ts": 'import { LIST } from "./list.ts"; export const FIRST = LIST["0"];',
+  "src/keys/case-14/case.ts":
+    'import { config } from "./config.ts"; export const VALUE = config["a-b"];',
+  "src/keys/case-15/case.ts": 'import { config } from "./config.ts"; export default config[`a-b`];',
+  "src/keys/case-16/case.ts": String.raw`import { config } from "./config.ts"; export default config["a\"b"];`,
+  "src/keys/case-17/case.ts":
+    'import * as ns from "./ns.ts"; export default ns["99999999999999999999"];',
+  "src/keys/case-18/case.ts": 'import * as ns from "./ns.ts"; export default ns.café;',
+  "src/keys/case-19/case.ts":
+    'import * as ns from "./ns.ts"; export default ns // the member\n  .run;',
+  "src/keys/case-20/case.ts": 'import * as ns from "./ns.ts"; export default ns\n.run;',
+  "src/keys/case-21/case.ts": 'import * as ns from "./ns.ts"; export default ns // x\n.run;',
+  "src/keys/case-22/case.ts": 'import * as ns from "./ns.ts"; export default ns["a  b"];',
+  "src/keys/case-23/case.ts": 'import * as ns from "./ns.ts"; export default ns[\n  "run"\n];',
+  "src/keys/case-24/case.ts": 'import * as ns from "./ns.ts"; export default ns \r\n\t.run;',
+  "src/keys/case-25/case.ts": 'import * as ns from "./ns.ts"; export default ns\r.run;',
+  "src/keys/case-26/case.ts": 'import * as ns from "./ns.ts"; export default ns /* a */\n  .run;',
+  "src/keys/case-27/case.ts": 'import { run } from "./run.ts"; export { run as "a-b" };',
+  "scripts/internal/start-check.ts": "export const check = 1;\n",
+  "src/oxfmt.ts": OWN_FORMAT_CONFIG,
+  "src/namespace.ts": 'export * as View from "./lib/view/index.tsx";',
+  "src/star/index.ts": 'export * from "./internal/value.ts";',
+  "src/jobs/index.ts": 'export * as Task from "./lib/task/index.ts";',
+  "src/views/index.tsx": 'export * as View from "./lib/view/index.tsx";',
+};
+
+const FORMAT_CONFIG_CASES = [
+  FORMAT_CONFIG_TEXT,
+  'import { lintConfig as FORMAT_CONFIG } from "@sshkeda/check"; export default FORMAT_CONFIG;',
+  'import FORMAT_CONFIG from "./config.ts"; export default FORMAT_CONFIG;',
+  'import { lintConfig } from "@sshkeda/check"; export default lintConfig;',
+  'import { FORMAT_CONFIG } from "@sshkeda/check"; export { FORMAT_CONFIG };',
+];
+
+export const reportsReExportSyntax = Task.make({
+  name: "Check reports re-export syntax, local aliases and static members with the locations and names as written",
+  run: Effect.gen(function* () {
+    const { status, tasks, diagnostics } = yield* checkOutput({
+      selectors: ["oxlint"],
+      files: {
+        ".gitignore": "node_modules\n",
+        ...SYNTAX_FILES,
       },
-      expected: {
-        code: reExportCase.code,
-        filename: reExportCase.filename,
-        messages: (reExportCase.errors ?? []).map(({ message }) => message),
-      },
+    });
+    const output = {
+      status,
+      tasks,
+      diagnostics: diagnostics.filter(
+        (line) => line.includes("sshkeda(no-re-exports):") || line.includes("ToolExited:"),
+      ),
     };
-  });
-
-const reExportsCheckTest = (cases: {
-  readonly valid: readonly { readonly code: string; readonly filename: string }[];
-  readonly invalid: readonly {
-    readonly code: string;
-    readonly filename: string;
-    readonly errors: readonly { readonly message: string }[];
-  }[];
-}) =>
-  Effect.gen(function* () {
-    const judged = yield* Effect.forEach([...cases.valid, ...cases.invalid], judgedCase);
-    expect(judged.map(({ reported }) => reported)).toEqual(judged.map(({ expected }) => expected));
-  });
-
-const reExport = (exported: string, binding: string, source: string) =>
-  `export ${exported} re-exports ${binding}, imported from ${source}`;
-
-const initializedTo = (exported: string, binding: string, source: string) =>
-  `export ${exported} is initialized to ${binding}, imported from ${source}`;
-
-const reExportMember = (exported: string, member: string, binding: string, source: string) =>
-  `export ${exported} re-exports ${member}, a member of ${binding} imported from ${source}`;
-
-const initializedToMember = (exported: string, member: string, binding: string, source: string) =>
-  `export ${exported} is initialized to ${member}, a member of ${binding} imported from ${source}`;
-
-export const exportsAreDefinedWhereTheyAreWritten = Task.make({
-  name: "no-re-exports rejects export from outside an index, export * in any file, export * as outside an index, export { } or export default naming an imported binding, export default of a direct member of an imported binding by a static or computed key, export import x = require() and export =, and an exported variable declaration initialized to such a binding or member, while exports a file declares itself stay allowed",
-  run: ruleTest("no-re-exports", {
-    valid: [
-      "export const VALUE = 1;",
-      "const VALUE = 1; export { VALUE };",
-      "const VALUE = 1; export { VALUE as RENAMED };",
-      "export default function run() {}",
-      "const run = () => 1; export default run;",
-      'import { make } from "./make.ts"; export const run = () => make();',
-      'import { LIMIT } from "./limits.ts"; export const DOUBLE_LIMIT = LIMIT * 2;',
-      'import type { Shape } from "./shape.ts"; export const read = (shape: Shape) => shape;',
-      'import * as values from "./values.ts"; export const FIRST = values.list[0];',
-      'import { make } from "./make.ts"; export default make();',
-      "import Shapes = Geometry.Shapes;",
-      "export import Shapes = Geometry.Shapes;",
-    ],
-    invalid: [
-      {
-        code: 'import { run } from "./internal/task.ts"; export const start = run;',
-        errors: [{ message: initializedTo("start", "run", "./internal/task.ts") }],
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        oxlint: "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
       },
-      {
-        code: 'import { VALUE } from "./values.ts"; export const ALIAS = VALUE;',
-        errors: [{ message: initializedTo("ALIAS", "VALUE", "./values.ts") }],
-      },
-      {
-        code: 'import * as values from "./values.ts"; export const VALUES = values;',
-        errors: [{ message: initializedTo("VALUES", "values", "./values.ts") }],
-      },
-      {
-        code: 'export { run } from "./internal/task.ts";',
-        filename: "src/task.ts",
-        errors: [
-          {
-            message: "export from ./internal/task.ts re-exports another module",
-          },
-        ],
-      },
-      {
-        code: 'export * from "./internal/task.ts";',
-        filename: "src/index.ts",
-        errors: [{ message: "export * from ./internal/task.ts re-exports another module" }],
-      },
-      {
-        code: 'export * as task from "./internal/task.ts";',
-        filename: "src/task.ts",
-        errors: [{ message: "export * as task from ./internal/task.ts re-exports another module" }],
-      },
-      {
-        code: 'export import task = require("./internal/task.ts");',
-        filename: "src/index.ts",
-        errors: [{ message: "export import task re-exports another module" }],
-      },
-      {
-        code: "const run = () => 1; export = run;",
-        filename: "src/index.ts",
-        errors: [{ message: "export = replaces the module's exports" }],
-      },
-      {
-        code: 'export { VALUE } from "./values.ts";',
-        errors: [
-          {
-            message: "export from ./values.ts re-exports another module",
-          },
-        ],
-      },
-      {
-        code: 'export type { Shape } from "./shape.ts";',
-        errors: [
-          {
-            message: "export from ./shape.ts re-exports another module",
-          },
-        ],
-      },
-      {
-        code: 'export * from "./values.ts";',
-        errors: [{ message: "export * from ./values.ts re-exports another module" }],
-      },
-      {
-        code: 'export * as values from "./values.ts";',
-        errors: [{ message: "export * as values from ./values.ts re-exports another module" }],
-      },
-      {
-        code: 'import { VALUE } from "./values.ts"; export { VALUE };',
-        errors: [{ message: reExport("VALUE", "VALUE", "./values.ts") }],
-      },
-      {
-        code: 'import { VALUE as SOURCE } from "./values.ts"; export { SOURCE as VALUE };',
-        errors: [{ message: reExport("VALUE", "SOURCE", "./values.ts") }],
-      },
-      {
-        code: 'import type { Shape } from "./shape.ts"; export type { Shape };',
-        errors: [{ message: reExport("Shape", "Shape", "./shape.ts") }],
-      },
-      {
-        code: 'import * as values from "./values.ts"; export { values };',
-        errors: [{ message: reExport("values", "values", "./values.ts") }],
-      },
-      {
-        code: 'import run from "./run.ts"; export default run;',
-        errors: [{ message: reExport("default", "run", "./run.ts") }],
-      },
-      {
-        code: 'import * as values from "./values.ts"; export default values.VALUE;',
-        errors: [{ message: reExportMember("default", "values.VALUE", "values", "./values.ts") }],
-      },
-      {
-        code: 'import * as values from "./values.ts"; export default values["VALUE"];',
-        errors: [
-          { message: reExportMember("default", 'values["VALUE"]', "values", "./values.ts") },
-        ],
-      },
-      {
-        code: 'export import values = require("./values");',
-        errors: [{ message: "export import values re-exports another module" }],
-      },
-      {
-        code: "const run = () => 1; export = run;",
-        errors: [{ message: "export = replaces the module's exports" }],
-      },
-    ],
+      diagnostics: [
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] scripts/case-3.ts:1:61: sshkeda(no-re-exports): export check re-exports check, imported from ./internal/start-check.ts",
+        "error: [oxlint] scripts/case-4.ts:1:1: sshkeda(no-re-exports): export from ./internal/start-check.ts re-exports another module",
+        "error: [oxlint] scripts/case-5.ts:1:1: sshkeda(no-re-exports): export * from ./internal/start-check.ts re-exports another module",
+        "error: [oxlint] scripts/case-6.ts:1:65: sshkeda(no-re-exports): export ci is initialized to check, imported from ./internal/start-check.ts",
+        "error: [oxlint] src/forms/case-12/case.ts:1:56: sshkeda(no-re-exports): export start is initialized to run, imported from ./internal/task.ts",
+        "error: [oxlint] src/forms/case-13/case.ts:1:51: sshkeda(no-re-exports): export ALIAS is initialized to VALUE, imported from ./values.ts",
+        "error: [oxlint] src/forms/case-14/case.ts:1:53: sshkeda(no-re-exports): export VALUES is initialized to values, imported from ./values.ts",
+        "error: [oxlint] src/forms/case-15/task.ts:1:1: sshkeda(no-re-exports): export from ./internal/task.ts re-exports another module",
+        "error: [oxlint] src/forms/case-16/index.ts:1:1: sshkeda(no-re-exports): export * from ./internal/task.ts re-exports another module",
+        "error: [oxlint] src/forms/case-17/task.ts:1:1: sshkeda(no-re-exports): export * as task from ./internal/task.ts re-exports another module",
+        "error: [oxlint] src/forms/case-18/index.ts:1:8: sshkeda(no-re-exports): export import task re-exports another module",
+        "error: [oxlint] src/forms/case-19/index.ts:1:22: sshkeda(no-re-exports): export = replaces the module's exports",
+        "error: [oxlint] src/forms/case-20/case.ts:1:1: sshkeda(no-re-exports): export from ./values.ts re-exports another module",
+        "error: [oxlint] src/forms/case-21/case.ts:1:1: sshkeda(no-re-exports): export from ./shape.ts re-exports another module",
+        "error: [oxlint] src/forms/case-22/case.ts:1:1: sshkeda(no-re-exports): export * from ./values.ts re-exports another module",
+        "error: [oxlint] src/forms/case-23/case.ts:1:1: sshkeda(no-re-exports): export * as values from ./values.ts re-exports another module",
+        "error: [oxlint] src/forms/case-24/case.ts:1:47: sshkeda(no-re-exports): export VALUE re-exports VALUE, imported from ./values.ts",
+        "error: [oxlint] src/forms/case-25/case.ts:1:57: sshkeda(no-re-exports): export VALUE re-exports SOURCE, imported from ./values.ts",
+        "error: [oxlint] src/forms/case-26/case.ts:1:56: sshkeda(no-re-exports): export Shape re-exports Shape, imported from ./shape.ts",
+        "error: [oxlint] src/forms/case-27/case.ts:1:49: sshkeda(no-re-exports): export values re-exports values, imported from ./values.ts",
+        "error: [oxlint] src/forms/case-28/case.ts:1:29: sshkeda(no-re-exports): export default re-exports run, imported from ./run.ts",
+        "error: [oxlint] src/forms/case-29/case.ts:1:40: sshkeda(no-re-exports): export default re-exports values.VALUE, a member of values imported from ./values.ts",
+        'error: [oxlint] src/forms/case-30/case.ts:1:40: sshkeda(no-re-exports): export default re-exports values["VALUE"], a member of values imported from ./values.ts',
+        "error: [oxlint] src/forms/case-31/case.ts:1:8: sshkeda(no-re-exports): export import values re-exports another module",
+        "error: [oxlint] src/forms/case-32/case.ts:1:22: sshkeda(no-re-exports): export = replaces the module's exports",
+        "error: [oxlint] src/initializers/case-10/case.ts:1:54: sshkeda(no-re-exports): export GET is initialized to handler, imported from ./handler.ts",
+        "error: [oxlint] src/initializers/case-11/case.ts:1:45: sshkeda(no-re-exports): export started is initialized to ns.run, a member of ns imported from ./ns.ts",
+        "error: [oxlint] src/initializers/case-12/case.ts:1:41: sshkeda(no-re-exports): export default re-exports handler, imported from ./handler.ts",
+        "error: [oxlint] src/initializers/case-13/case.ts:1:71: sshkeda(no-re-exports): export GET is initialized to handler, imported from ./handler.ts",
+        "error: [oxlint] src/initializers/case-14/case.ts:1:52: sshkeda(no-re-exports): export default is initialized to ns.run, a member of ns imported from ./ns.ts",
+        "error: [oxlint] src/initializers/case-15/case.ts:1:77: sshkeda(no-re-exports): export GET is initialized to handler, imported from ./handler.ts",
+        "error: [oxlint] src/initializers/case-16/case.ts:1:45: sshkeda(no-re-exports): export started is initialized to ns.group.run, a member of ns imported from ./ns.ts",
+        "error: [oxlint] src/initializers/case-17/case.ts:1:47: sshkeda(no-re-exports): export run is initialized to ns.run, a member of ns imported from ./ns.ts",
+        "error: [oxlint] src/initializers/case-17/case.ts:1:52: sshkeda(no-re-exports): export halt is initialized to ns.stop, a member of ns imported from ./ns.ts",
+        "error: [oxlint] src/initializers/case-18/case.ts:1:60: sshkeda(no-re-exports): export shout is initialized to TOOLS.groups.loud.shout, a member of TOOLS imported from ./tools.ts",
+        'error: [oxlint] src/initializers/case-19/case.ts:1:54: sshkeda(no-re-exports): export VALUE is initialized to config["a-b"], a member of config imported from ./config.ts',
+        "error: [oxlint] src/initializers/case-20/case.ts:1:8: sshkeda(no-re-exports): export import values re-exports another module",
+        "error: [oxlint] src/initializers/case-4/case.ts:1:46: sshkeda(no-re-exports): export started is initialized to run, imported from ./run.ts",
+        "error: [oxlint] src/initializers/case-5/case.ts:1:44: sshkeda(no-re-exports): export started is initialized to run, imported from ./run.ts",
+        "error: [oxlint] src/initializers/case-6/case.ts:1:45: sshkeda(no-re-exports): export started is initialized to ns.run, a member of ns imported from ./ns.ts",
+        'error: [oxlint] src/initializers/case-6/case.ts:1:63: sshkeda(no-re-exports): export stopped is initialized to ns["stop"], a member of ns imported from ./ns.ts',
+        "error: [oxlint] src/initializers/case-7/case.ts:1:55: sshkeda(no-re-exports): export Id is initialized to Schema.String, a member of Schema imported from effect/Schema",
+        "error: [oxlint] src/initializers/case-8/case.ts:1:47: sshkeda(no-re-exports): export Id is initialized to Schema.String, a member of Schema imported from effect",
+        "error: [oxlint] src/initializers/case-9/case.ts:1:42: sshkeda(no-re-exports): export started re-exports run, imported from ./run.ts",
+        'error: [oxlint] src/keys/case-13/case.ts:1:48: sshkeda(no-re-exports): export FIRST is initialized to LIST["0"], a member of LIST imported from ./list.ts',
+        'error: [oxlint] src/keys/case-14/case.ts:1:52: sshkeda(no-re-exports): export VALUE is initialized to config["a-b"], a member of config imported from ./config.ts',
+        "error: [oxlint] src/keys/case-15/case.ts:1:39: sshkeda(no-re-exports): export default re-exports config[`a-b`], a member of config imported from ./config.ts",
+        String.raw`error: [oxlint] src/keys/case-16/case.ts:1:39: sshkeda(no-re-exports): export default re-exports config["a\"b"], a member of config imported from ./config.ts`,
+        'error: [oxlint] src/keys/case-17/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns["99999999999999999999"], a member of ns imported from ./ns.ts',
+        "error: [oxlint] src/keys/case-18/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns.café, a member of ns imported from ./ns.ts",
+        String.raw`error: [oxlint] src/keys/case-19/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns // the member\n  .run, a member of ns imported from ./ns.ts`,
+        String.raw`error: [oxlint] src/keys/case-20/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns\n.run, a member of ns imported from ./ns.ts`,
+        String.raw`error: [oxlint] src/keys/case-21/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns // x\n.run, a member of ns imported from ./ns.ts`,
+        'error: [oxlint] src/keys/case-22/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns["a  b"], a member of ns imported from ./ns.ts',
+        String.raw`error: [oxlint] src/keys/case-23/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns[\n  "run"\n], a member of ns imported from ./ns.ts`,
+        String.raw`error: [oxlint] src/keys/case-24/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns \n${"\t"}.run, a member of ns imported from ./ns.ts`,
+        String.raw`error: [oxlint] src/keys/case-25/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns\n.run, a member of ns imported from ./ns.ts`,
+        String.raw`error: [oxlint] src/keys/case-26/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns /* a */\n  .run, a member of ns imported from ./ns.ts`,
+        'error: [oxlint] src/keys/case-27/case.ts:1:42: sshkeda(no-re-exports): export "a-b" re-exports run, imported from ./run.ts',
+        "error: [oxlint] src/members/case-2/case.ts:1:32: sshkeda(no-re-exports): export default re-exports ns.run, a member of ns imported from ./ns.ts",
+        "error: [oxlint] src/members/case-3/case.ts:1:37: sshkeda(no-re-exports): export default re-exports NAMES.length, a member of NAMES imported from ./names.ts",
+        "error: [oxlint] src/members/case-4/case.ts:1:34: sshkeda(no-re-exports): export default re-exports Effect.void, a member of Effect imported from effect",
+        'error: [oxlint] src/members/case-5/case.ts:1:33: sshkeda(no-re-exports): export default re-exports tools["run"], a member of tools imported from ./tools.ts',
+        "error: [oxlint] src/members/case-6/case.ts:1:35: sshkeda(no-re-exports): export default re-exports data.items.length, a member of data imported from ./data.ts",
+        "error: [oxlint] src/members/case-7/case.ts:1:40: sshkeda(no-re-exports): export default re-exports values.group.VALUE, a member of values imported from ./values.ts",
+        "error: [oxlint] src/namespace.ts:1:1: sshkeda(no-re-exports): export * as View from ./lib/view/index.tsx re-exports another module",
+        "error: [oxlint] src/oxfmt.ts:1:49: sshkeda(no-re-exports): export default re-exports FORMAT_CONFIG, imported from @sshkeda/check",
+        "error: [oxlint] src/star/index.ts:1:1: sshkeda(no-re-exports): export * from ./internal/value.ts re-exports another module",
+      ],
+    });
   }),
 });
 
-const DEFAULT_EXPORT_OF_AN_IMPORT_ALLOWED = [{ defaultExportOfAnImport: "allowed" }] as const;
-
-export const aScriptMayDefaultExportAnImport = Task.make({
-  name: "no-re-exports with defaultExportOfAnImport allowed, as files directly in scripts/ have it, accepts export default of an imported binding, a member of one or a local initialized to one, while it still rejects export { }, export from, export * and an exported variable initialized to an imported binding",
-  run: ruleTest("no-re-exports", {
-    valid: [
-      'import { check } from "./internal/start-check.ts"; export default check;',
-      'import * as tasks from "./internal/start-check.ts"; export default tasks.check;',
-      'import { check } from "./internal/start-check.ts"; const ci = check; export default ci;',
-    ].map((code) => ({ code, options: DEFAULT_EXPORT_OF_AN_IMPORT_ALLOWED })),
-    invalid: [
-      {
-        code: 'import { check } from "./internal/start-check.ts"; export { check };',
-        options: DEFAULT_EXPORT_OF_AN_IMPORT_ALLOWED,
-        errors: [{ message: reExport("check", "check", "./internal/start-check.ts") }],
+export const checksFormatConfigExports = Task.make({
+  name: "Check accepts the formatter config's public export and reports other imported exports",
+  run: Effect.gen(function* () {
+    const output = yield* checkOutput({
+      selectors: ["bun-fmt"],
+      files: Object.fromEntries(
+        FORMAT_CONFIG_CASES.flatMap((code, index) =>
+          Object.entries(
+            nestedCheckFiles(`format-config-${index}`, {
+              "oxfmt.config.ts": code,
+              "src/index.ts": RUN,
+            }),
+          ),
+        ),
+      ),
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "bun-fmt": "failed",
+        "start-directory": "passed",
       },
-      {
-        code: 'export { check } from "./internal/start-check.ts";',
-        options: DEFAULT_EXPORT_OF_AN_IMPORT_ALLOWED,
-        errors: [{ message: "export from ./internal/start-check.ts re-exports another module" }],
-      },
-      {
-        code: 'export * from "./internal/start-check.ts";',
-        options: DEFAULT_EXPORT_OF_AN_IMPORT_ALLOWED,
-        errors: [{ message: "export * from ./internal/start-check.ts re-exports another module" }],
-      },
-      {
-        code: 'import { check } from "./internal/start-check.ts"; export const ci = check;',
-        options: DEFAULT_EXPORT_OF_AN_IMPORT_ALLOWED,
-        errors: [{ message: initializedTo("ci", "check", "./internal/start-check.ts") }],
-      },
-    ],
+      diagnostics: [
+        "error: [bun-fmt] cases/format-config-1/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] cases/format-config-2/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] cases/format-config-3/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] cases/format-config-4/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+      ],
+    });
   }),
 });
 
-export const aStaticMemberOfAnImportIsReExported = Task.make({
-  name: "no-re-exports reports export default of a static member of an imported binding, a member of a member included, whether a namespace, named or default import, naming the export and the binding, while import x = require() bindings are not followed",
-  run: ruleTest("no-re-exports", {
-    valid: [
-      'import tools = require("./tools.ts"); export { tools };',
-      'import { make } from "./make.ts"; export const run = (make: () => number) => make;',
-    ],
-    invalid: [
-      {
-        code: 'import * as ns from "./ns.ts"; export default ns.run;',
-        errors: [{ message: reExportMember("default", "ns.run", "ns", "./ns.ts") }],
-      },
-      {
-        code: 'import { NAMES } from "./names.ts"; export default NAMES.length;',
-        errors: [{ message: reExportMember("default", "NAMES.length", "NAMES", "./names.ts") }],
-      },
-      {
-        code: 'import { Effect } from "effect"; export default Effect.void;',
-        errors: [{ message: reExportMember("default", "Effect.void", "Effect", "effect") }],
-      },
-      {
-        code: 'import tools from "./tools.ts"; export default tools["run"];',
-        errors: [{ message: reExportMember("default", 'tools["run"]', "tools", "./tools.ts") }],
-      },
-      {
-        code: 'import { data } from "./data.ts"; export default data.items.length;',
-        errors: [{ message: reExportMember("default", "data.items.length", "data", "./data.ts") }],
-      },
-      {
-        code: 'import * as values from "./values.ts"; export default values.group.VALUE;',
-        errors: [
-          { message: reExportMember("default", "values.group.VALUE", "values", "./values.ts") },
-        ],
-      },
-    ],
-  }),
-});
+const runIndexCases = (project: {
+  readonly directory: string;
+  readonly taskStateDirectory: string;
+}) => checkOutput({ ...project, selectors: ["checker-queries"] });
 
 const INDEX_FIXTURE_FILES = [
   "src/a/index.ts",
@@ -304,19 +336,23 @@ const INDEX_FIXTURE_FILES = [
   "packages/lib/index.ts",
 ] as const;
 
-const OUTSIDE_LAYOUT = "a file outside this index's own internal/ and shared/";
-
 const exportFrom = (source: string) => `export { run } from "${source}";`;
 
 export const anIndexReExportIsJudgedByTheFileItResolvesTo = Task.make({
-  name: 'the re-exports check resolves an index\'s export from path with the import-boundary check\'s resolver setup and states the one fact that is wrong about the real file it resolves to: a package or built-in under any of its names, bun: included, a file outside the index\'s own internal/ and shared/, a file in a subdirectory of them, an index file, a declaration file, or a file without a .ts or .tsx extension, so a trailing slash, /.. above the root, file:// URLs and symlinks mean what the resolver makes of them, a symlinked index resolves from its target, a hoisted dependency, a workspace package behind a node_modules symlink and a directory whose package.json has a string name are packages, while a package.json without one, such as { "type": "module" }, makes no package, an unknown bun: or node: module and a path that resolves to no file are left to the import-boundary check and the type check, and a project inside a node_modules directory is judged like any other; a renaming is reported only when the file is allowed, so not for a path that resolves to no file',
+  name: "Check judges index re-exports by their real targets, including packages, built-ins, aliases and symlinks",
   run: Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const directory = path.join(
-      yield* fileSystem.makeTempDirectoryScoped(),
-      "node_modules/project",
+    const parent = path.join(yield* fileSystem.makeTempDirectoryScoped(), "node_modules");
+    yield* fileSystem.makeDirectory(parent);
+    const project = yield* makeProject(
+      STRICT_COMPILER_OPTIONS,
+      { ".gitignore": "node_modules\n" },
+      undefined,
+      { include: ["**/*.ts", "**/*.tsx"], exclude: ["node_modules"] },
+      parent,
     );
+    const { directory } = project;
     const manifests = {
       "node_modules/pkg/package.json": '{ "name": "pkg", "exports": { ".": "./index.js" } }',
       "../hoisted/package.json": '{ "name": "hoisted", "exports": { ".": "./index.ts" } }',
@@ -346,586 +382,195 @@ export const anIndexReExportIsJudgedByTheFileItResolvesTo = Task.make({
     yield* fileSystem.symlink("../../packages/lib", path.join(directory, "node_modules/@ws/lib"));
     const index = path.join(directory, "src/a/index.ts");
     const internalFile = path.join(directory, "src/a/internal/a.ts");
-    const reported = (source: string, fact: string, filename = index) => ({
-      code: exportFrom(source),
-      filename,
-      errors: [{ message: `export from ${source} ${fact}` }],
-    });
-    const indexIn = (module: string) => path.join(directory, `src/${module}/index.ts`);
-    return yield* reExportsCheckTest({
-      valid: [
-        ...[
-          "./internal/a.ts",
-          "./shared/a.ts",
-          "./internal/view.tsx",
-          "./internal/../shared/a.ts",
-          "./internal//a.ts",
-          "./internal/./a.ts",
-          "../a/internal/a.ts",
-          "./internal/a.ts/.",
-          "./internal/a.ts/x/..",
-          "./internal/a",
-          "./internal/a.js",
-          "./internal/A.ts",
-          "./internal/a.ts/",
-          "./internal/missing.ts",
-          "missing-package",
-          "bun:nope",
-          "node:nope",
-          "pkg/index.js",
-          `/..${internalFile}`,
-          `file://${internalFile}`,
-          internalFile,
-        ].map((source) => ({ code: exportFrom(source), filename: index })),
-        ...[
-          ["d", "./internal/a.ts"],
-          ["c", "./internal/a.ts"],
-          ["e", "./internal/a.ts"],
-          ["f", "./shared/a.ts"],
-          ["g", "./internal/a.ts"],
-        ].map(([module = "", source = ""]) => ({
-          code: exportFrom(source),
-          filename: indexIn(module),
-        })),
-        { code: 'export { run, default } from "./internal/a.ts";', filename: index },
-        { code: 'export { run as start } from "./internal/missing.ts";', filename: index },
-        {
-          code: 'export { type Shape, run } from "./shared/a.ts";',
-          filename: path.join(directory, "src/a/index.tsx"),
-        },
-      ],
-      invalid: [
-        ...[
-          "pkg",
-          "hoisted",
-          "@ws/lib",
-          "node:fs",
-          "fs",
-          "bun",
-          "bun:test",
-          "bun:sqlite",
-          "bun:fs",
-          "bun:path",
-          "bun:child_process",
-        ].map((source) => reported(source, "re-exports a package or built-in")),
-        ...[
-          "./a.ts",
-          "../internal/a.ts",
-          "./child/index.ts",
-          "./internal/../../b/internal/x.ts",
-          "./shared/../a.ts",
-          "./internal/link.ts",
-        ].map((source) => reported(source, `re-exports ${OUTSIDE_LAYOUT}`)),
-        reported("./internal/a.ts", "re-exports a package or built-in", indexIn("h")),
-        reported("../b/internal/x.ts", `re-exports ${OUTSIDE_LAYOUT}`, indexIn("c")),
-        reported("./internal/sub/a.ts", "re-exports a file in a subdirectory of internal/"),
-        reported("./internal/./sub//a.ts", "re-exports a file in a subdirectory of internal/"),
-        reported("./shared/sub/a.ts/.", "re-exports a file in a subdirectory of shared/"),
-        ...[
-          "./internal/index.ts",
-          "./shared/index.tsx",
-          "./internal/",
-          "./internal",
-          "./internal/.",
-          "./internal/a.ts/..",
-          "./internal/index.ts/x/..",
-        ].map((source) => reported(source, "re-exports an index file")),
-        reported("./internal/shape.d.ts", "re-exports a declaration file"),
-        reported("./internal/shape", "re-exports a declaration file"),
-        reported("./internal/legacy.js", "re-exports a file without a .ts or .tsx extension"),
-        reported("./internal/data.json", "re-exports a file without a .ts or .tsx extension"),
-        {
-          code: 'export { run as start } from "./internal/a.ts";',
-          filename: index,
-          errors: [{ message: "export from ./internal/a.ts renames run to start" }],
-        },
-        {
-          code: 'export { run as start } from "./a.ts";',
-          filename: index,
-          errors: [{ message: `export from ./a.ts re-exports ${OUTSIDE_LAYOUT}` }],
-        },
-      ],
-    });
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const aDirectoryNamedPackageJsonMakesNoPackage = Task.make({
-  name: "the re-exports check reads a directory named package.json as no package.json, like the import-boundary check and the resolver, so it makes no package and the rule still judges the index's export from",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const files = [
-      "package.json",
-      "src/a/index.ts",
-      "src/a/a.ts",
-      "src/a/internal/a.ts",
-      "src/c/index.ts",
-      "src/c/a.ts",
-      "src/c/internal/a.ts",
+    const indexSources = [
+      "./internal/a.ts",
+      "./shared/a.ts",
+      "./internal/view.tsx",
+      "./internal/../shared/a.ts",
+      "./internal//a.ts",
+      "./internal/./a.ts",
+      "../a/internal/a.ts",
+      "./internal/a.ts/.",
+      "./internal/a.ts/x/..",
+      "./internal/a",
+      "./internal/a.js",
+      "./internal/A.ts",
+      "./internal/a.ts/",
+      "./internal/missing.ts",
+      "missing-package",
+      "bun:nope",
+      "node:nope",
+      "pkg/index.js",
+      `/..${internalFile}`,
+      `file://${internalFile}`,
+      internalFile,
+      "pkg",
+      "hoisted",
+      "@ws/lib",
+      "node:fs",
+      "fs",
+      "bun",
+      "bun:test",
+      "bun:sqlite",
+      "bun:fs",
+      "bun:path",
+      "bun:child_process",
+      "./a.ts",
+      "../internal/a.ts",
+      "./child/index.ts",
+      "./internal/../../b/internal/x.ts",
+      "./shared/../a.ts",
+      "./internal/link.ts",
+      "./internal/sub/a.ts",
+      "./internal/./sub//a.ts",
+      "./shared/sub/a.ts/.",
+      "./internal/index.ts",
+      "./shared/index.tsx",
+      "./internal/",
+      "./internal",
+      "./internal/.",
+      "./internal/a.ts/..",
+      "./internal/index.ts/x/..",
+      "./internal/shape.d.ts",
+      "./internal/shape",
+      "./internal/legacy.js",
+      "./internal/data.json",
     ];
-    for (const file of files) {
-      yield* fileSystem.makeDirectory(path.dirname(path.join(directory, file)), {
-        recursive: true,
-      });
-      yield* fileSystem.writeFileString(
-        path.join(directory, file),
-        file.endsWith(".json") ? '{ "name": "p" }' : "export const run = 1;\n",
-      );
-    }
-    yield* fileSystem.makeDirectory(path.join(directory, "src/a/internal/package.json"));
-    yield* fileSystem.makeDirectory(path.join(directory, "src/c/package.json"));
-    const indexIn = (module: string) => path.join(directory, `src/${module}/index.ts`);
-    yield* reExportsCheckTest({
-      valid: ["a", "c"].map((module) => ({
-        code: exportFrom("./internal/a.ts"),
-        filename: indexIn(module),
-      })),
-      invalid: ["a", "c"].map((module) => ({
-        code: exportFrom("./a.ts"),
-        filename: indexIn(module),
-        errors: [{ message: `export from ./a.ts re-exports ${OUTSIDE_LAYOUT}` }],
-      })),
-    });
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-const RUN = "export const run = 1;\n";
-const GIT_HEAD = "ref: refs/heads/main\n";
-
-const unjudged = (source: string, manifest: string, reason: string) =>
-  `export from ${source} cannot be judged, since ${manifest} cannot be read as a package.json: ${reason}`;
-
-export const aBadPackageJsonIsReported = Task.make({
-  name: "the re-exports check reports an index's export from when a package.json it reads to find the index's package or the resolved file's cannot be read, is a symlink to itself, is no JSON, or has a name that is no string, such as { \"name\": 5 }, naming that package.json relative to the index's directory and why, in the same words as the import-boundary check and the file listing, instead of reading it as unnamed or crashing, while a package.json that starts with a UTF-8 byte order mark is read as Node and oxc read it",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    yield* writtenFiles(directory, {
-      "package.json": '{ "name": "p" }',
-      "src/b/internal/package.json": '{ "name": "b" }',
-      "src/d/internal/package.json": '{ "name": 5 }',
-      "src/e/internal/package.json": "{ name: e }",
-      "src/f/package.json": '{ "name": null }',
-      "src/g/internal/package.json": "\uFEFF{}\n",
-      "src/h/package.json": '\uFEFF{"name":"x"}\n',
-      ...Object.fromEntries(
-        ["b", "d", "e", "f", "g", "h", "i"].map((module) => [`src/${module}/internal/a.ts`, RUN]),
-      ),
-    });
-    const unreadable = path.join(directory, "src/b/internal/package.json");
-    yield* fileSystem.chmod(unreadable, NO_PERMISSIONS);
-    yield* fileSystem.symlink("package.json", path.join(directory, "src/i/internal/package.json"));
-    const exportIn = (module: string) => ({
-      code: exportFrom("./internal/a.ts"),
-      filename: path.join(directory, `src/${module}/index.ts`),
-    });
-    const badManifest = (module: string, manifest: string, reason: string) => ({
-      ...exportIn(module),
-      errors: [{ message: unjudged("./internal/a.ts", manifest, reason) }],
-    });
-    yield* reExportsCheckTest({
-      valid: [exportIn("g"), exportIn("h")],
-      invalid: [
-        badManifest("b", "./internal/package.json", "reading it failed with EACCES"),
-        badManifest("d", "./internal/package.json", 'Expected string at ["name"]'),
-        badManifest("e", "./internal/package.json", "Expected a valid JSON string"),
-        badManifest("f", "./package.json", 'Expected string at ["name"]'),
-        badManifest("i", "./internal/package.json", "reading it failed with ELOOP"),
-      ],
-    });
-    yield* fileSystem.chmod(unreadable, OWNER_WRITES_EVERYONE_READS);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const aResolutionErrorIsExplainedByThePackageJsonsAround = Task.make({
-  name: "when the resolver finds no file but fails, no-re-exports reads the package.json files around the index and, for a relative path, around its target, so a package.json that is no JSON is reported by its path even when the project's path holds a \" or a backslash, and a resolver failure that no package.json explains, such as an empty path or a package whose package.json is no JSON, is reported with the resolver's words instead of read as no file",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    const projects = ['quo"te', String.raw`back\slash`].map((name) => path.join(directory, name));
-    for (const project of projects) {
-      yield* writtenFiles(project, {
-        "package.json": '{ "name": "p" }',
-        "src/m/internal/package.json": "{ name: bad }",
-        "src/m/internal/a.ts": RUN,
-        "node_modules/broken/package.json": "{ broken",
-        "node_modules/broken/index.ts": RUN,
-      });
-    }
-    const exportIn = (project: string, source: string) => ({
-      code: exportFrom(source),
-      filename: path.join(project, "src/m/index.ts"),
-    });
-    const resolverFailure = (project: string, source: string) =>
-      moduleResolverFor([]).pipe(
-        Effect.flatMap((resolver) =>
-          Effect.promise(() =>
-            resolver.resolveFileAsync(path.join(project, "src/m/index.ts"), source),
-          ),
-        ),
-        Effect.map((resolved) => resolved.error ?? "no error"),
-      );
-    const invalid = yield* Effect.forEach(projects, (project) =>
-      Effect.gen(function* () {
-        const unexplained = yield* Effect.forEach(["", "broken"], (source) =>
-          resolverFailure(project, source).pipe(
-            Effect.map((failure) => ({
-              ...exportIn(project, source),
-              errors: [
-                {
-                  message: `export from ${source} cannot be judged, since the resolver failed: ${failure}`,
-                },
-              ],
-            })),
-          ),
-        );
-        return [
-          {
-            ...exportIn(project, "./internal/a.ts"),
-            errors: [
-              {
-                message: unjudged(
-                  "./internal/a.ts",
-                  "./internal/package.json",
-                  "Expected a valid JSON string",
-                ),
-              },
-            ],
-          },
-          ...unexplained,
-        ];
-      }),
+    yield* fileSystem.writeFileString(
+      index,
+      [
+        ...indexSources.map((source) => exportFrom(source)),
+        'export { run, default } from "./internal/a.ts";',
+        'export { run as start } from "./internal/missing.ts";',
+        'export { run as start } from "./internal/a.ts";',
+        'export { run as start } from "./a.ts";',
+      ].join("\n"),
     );
-    yield* reExportsCheckTest({ valid: [], invalid: invalid.flat() });
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const aPackageJsonAboveTheProjectIsNeverRead = Task.make({
-  name: "the re-exports check stops looking for the nearest package.json with a string name at the git repository's root, the nearest directory above the file that holds .git, so a package.json above a repository whose own package.json has no name is never read, even when it is no JSON",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    const project = path.join(directory, "project");
     yield* writtenFiles(directory, {
-      "package.json": "{ broken\n",
-      "project/.git/HEAD": GIT_HEAD,
-      "project/package.json": '{ "private": true }\n',
-      "project/src/m/internal/a.ts": RUN,
-      "project/src/m/a.ts": RUN,
-    });
-    yield* reExportsCheckTest({
-      valid: [
-        {
-          code: exportFrom("./internal/a.ts"),
-          filename: path.join(project, "src/m/index.ts"),
-        },
-      ],
-      invalid: [
-        {
-          code: exportFrom("./a.ts"),
-          filename: path.join(project, "src/m/index.ts"),
-          errors: [{ message: `export from ./a.ts re-exports ${OUTSIDE_LAYOUT}` }],
-        },
-      ],
-    });
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const theWorkingDirectoryNeverChangesAReport = Task.make({
-  name: "the re-exports check bounds the search for the index's package and its target's by the git repository's root above each, found from the file alone, so it reports the same whatever directory it runs from, and never reads a package.json above the repository",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    const projects = ["named", "unnamed"];
-    yield* writtenFiles(directory, {
-      "package.json": "{ broken\n",
-      "named/package.json": '{ "name": "p" }\n',
-      "unnamed/package.json": '{ "private": true }\n',
-      ...Object.fromEntries(
-        projects.flatMap((project) => [
-          [`${project}/.git/HEAD`, GIT_HEAD],
-          [`${project}/src/m/internal/a.ts`, RUN],
-        ]),
+      "src/a/index.tsx": 'export { type Shape, run } from "./shared/a.ts";',
+      "src/c/index.ts": [exportFrom("./internal/a.ts"), exportFrom("../b/internal/x.ts")].join(
+        "\n",
       ),
+      "src/e/index.ts": exportFrom("./internal/a.ts"),
+      "src/f/index.ts": exportFrom("./shared/a.ts"),
+      "src/g/index.ts": exportFrom("./internal/a.ts"),
+      "src/h/index.ts": exportFrom("./internal/a.ts"),
+      "src/k/index.ts": [exportFrom("./internal/a.ts"), exportFrom("./a.ts")].join("\n"),
+      "src/k/a.ts": RUN,
+      "src/k/internal/a.ts": RUN,
+      "src/k/internal/package.json/note.txt": "",
+      "src/l/index.ts": [exportFrom("./internal/a.ts"), exportFrom("./a.ts")].join("\n"),
+      "src/l/a.ts": RUN,
+      "src/l/internal/a.ts": RUN,
+      "src/l/package.json/note.txt": "",
+      "packages/lib/tsconfig.json": { extends: "../../tsconfig.json", include: ["**/*.ts"] },
+      "packages/lib/oxlint.config.ts": lintConfigSource("{}"),
+      "src/h/internal/tsconfig.json": { extends: "../../../tsconfig.json", include: ["**/*.ts"] },
+      "src/h/internal/oxlint.config.ts": lintConfigSource("{}"),
     });
-    yield* reExportsCheckTest({
-      valid: projects.map((project) => ({
-        code: exportFrom("./internal/a.ts"),
-        filename: path.join(directory, project, "src/m/index.ts"),
-      })),
-      invalid: projects.map((project) => ({
-        code: exportFrom("../m/internal/a.ts"),
-        filename: path.join(directory, project, "src/n/index.ts"),
-        errors: [{ message: `export from ../m/internal/a.ts re-exports ${OUTSIDE_LAYOUT}` }],
-      })),
+    const output = yield* runIndexCases(project);
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "checker-queries": "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] src/a/index.ts:36: import-boundaries PlainDirectoryImported: imports src/b/internal/x.ts, inside src/b/internal/, which only src/b/ may import",
+        "error: [checker-queries] src/a/index.ts:38: import-boundaries PlainDirectoryImported: imports src/b/internal/x.ts, inside src/b/internal/, which only src/b/ may import",
+        "error: [checker-queries] src/c/index.ts:2: import-boundaries PlainDirectoryImported: imports src/b/internal/x.ts, inside src/b/internal/, which only src/b/ may import",
+        "error: [checker-queries] src/h/index.ts:1: import-boundaries ModuleInternalsImported: imports src/h/internal/a.ts, inside package src/h/internal/, from outside it",
+        "error: [checker-queries] src/a/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/child/index.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/index.ts:53: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/a/index.ts:53: export-placement UnusedExport: export default is used by nothing",
+        "error: [checker-queries] src/a/index.ts:56: export-placement UnusedExport: export start is used by nothing",
+        "error: [checker-queries] src/a/index.tsx:1: export-placement UnusedExport: export Shape is used by nothing",
+        "error: [checker-queries] src/a/index.tsx:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/a/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/internal/index.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/internal/legacy.js:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/internal/sub/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/internal/sub/index.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/a/internal/view.tsx:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/shared/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/shared/index.tsx:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/a/shared/sub/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/b/internal/x.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/c/index.ts:2: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/c/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/c/index.ts",
+        "error: [checker-queries] src/d/internal/a.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/e/index.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/e/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/e/index.ts",
+        "error: [checker-queries] src/f/index.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/f/shared/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/f/index.ts",
+        "error: [checker-queries] src/g/index.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/g/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/g/index.ts",
+        "error: [checker-queries] src/h/index.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/a/index.ts",
+        "error: [checker-queries] src/k/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/k/index.ts",
+        "error: [checker-queries] src/k/index.ts:2: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/k/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/k/index.ts",
+        "error: [checker-queries] src/l/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/l/index.ts",
+        "error: [checker-queries] src/l/index.ts:2: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/l/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/l/index.ts",
+        "error: [checker-queries] src/a/index.ts:22: re-exports IndexReExportRefused: export from pkg re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:23: re-exports IndexReExportRefused: export from hoisted re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:24: re-exports IndexReExportRefused: export from @ws/lib re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:25: re-exports IndexReExportRefused: export from node:fs re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:26: re-exports IndexReExportRefused: export from fs re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:27: re-exports IndexReExportRefused: export from bun re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:28: re-exports IndexReExportRefused: export from bun:test re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:29: re-exports IndexReExportRefused: export from bun:sqlite re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:30: re-exports IndexReExportRefused: export from bun:fs re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:31: re-exports IndexReExportRefused: export from bun:path re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:32: re-exports IndexReExportRefused: export from bun:child_process re-exports a package or built-in",
+        "error: [checker-queries] src/a/index.ts:33: re-exports IndexReExportRefused: export from ./a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/a/index.ts:34: re-exports IndexReExportRefused: export from ../internal/a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/a/index.ts:35: re-exports IndexReExportRefused: export from ./child/index.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/a/index.ts:36: re-exports IndexReExportRefused: export from ./internal/../../b/internal/x.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/a/index.ts:37: re-exports IndexReExportRefused: export from ./shared/../a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/a/index.ts:38: re-exports IndexReExportRefused: export from ./internal/link.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/a/index.ts:39: re-exports IndexReExportRefused: export from ./internal/sub/a.ts re-exports a file in a subdirectory of internal/",
+        "error: [checker-queries] src/a/index.ts:40: re-exports IndexReExportRefused: export from ./internal/./sub//a.ts re-exports a file in a subdirectory of internal/",
+        "error: [checker-queries] src/a/index.ts:41: re-exports IndexReExportRefused: export from ./shared/sub/a.ts/. re-exports a file in a subdirectory of shared/",
+        "error: [checker-queries] src/a/index.ts:42: re-exports IndexReExportRefused: export from ./internal/index.ts re-exports an index file",
+        "error: [checker-queries] src/a/index.ts:43: re-exports IndexReExportRefused: export from ./shared/index.tsx re-exports an index file",
+        "error: [checker-queries] src/a/index.ts:44: re-exports IndexReExportRefused: export from ./internal/ re-exports an index file",
+        "error: [checker-queries] src/a/index.ts:45: re-exports IndexReExportRefused: export from ./internal re-exports an index file",
+        "error: [checker-queries] src/a/index.ts:46: re-exports IndexReExportRefused: export from ./internal/. re-exports an index file",
+        "error: [checker-queries] src/a/index.ts:47: re-exports IndexReExportRefused: export from ./internal/a.ts/.. re-exports an index file",
+        "error: [checker-queries] src/a/index.ts:48: re-exports IndexReExportRefused: export from ./internal/index.ts/x/.. re-exports an index file",
+        "error: [checker-queries] src/a/index.ts:49: re-exports IndexReExportRefused: export from ./internal/shape.d.ts re-exports a declaration file",
+        "error: [checker-queries] src/a/index.ts:50: re-exports IndexReExportRefused: export from ./internal/shape re-exports a declaration file",
+        "error: [checker-queries] src/a/index.ts:51: re-exports IndexReExportRefused: export from ./internal/legacy.js re-exports a file without a .ts or .tsx extension",
+        "error: [checker-queries] src/a/index.ts:52: re-exports IndexReExportRefused: export from ./internal/data.json re-exports a file without a .ts or .tsx extension",
+        "error: [checker-queries] src/a/index.ts:55: re-exports IndexReExportRefused: export from ./internal/a.ts renames run to start",
+        "error: [checker-queries] src/a/index.ts:56: re-exports IndexReExportRefused: export from ./a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/c/index.ts:2: re-exports IndexReExportRefused: export from ../b/internal/x.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/h/index.ts:1: re-exports IndexReExportRefused: export from ./internal/a.ts re-exports a package or built-in",
+        "error: [checker-queries] src/k/index.ts:2: re-exports IndexReExportRefused: export from ./a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/l/index.ts:2: re-exports IndexReExportRefused: export from ./a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/h/internal/a.ts:1: export-placement UnusedExport: export run is used by nothing",
+      ],
     });
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+  }).pipe(Effect.scoped),
 });
-
-export const anUnnamedPackageJsonNeverEndsTheSearch = Task.make({
-  name: 'the re-exports check judges an index and its target by the nearest package.json with a string name above each, so a package.json without a name between the index and the project\'s named one, such as src/package.json holding { "type": "module" }, leaves a target outside src/ in the index\'s package: it re-exports a file outside the layout, not a package',
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const project = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    yield* writtenFiles(project, {
-      ".git/HEAD": GIT_HEAD,
-      "package.json": '{ "name": "p" }\n',
-      "src/package.json": '{ "type": "module" }\n',
-      "lib/a.ts": RUN,
-      "src/other/a.ts": RUN,
-      "src/m/internal/a.ts": RUN,
-    });
-    const index = path.join(project, "src/m/index.ts");
-    const workingDirectories = [".", "src", "src/m"].map((directory) =>
-      path.join(project, directory),
-    );
-    yield* reExportsCheckTest({
-      valid: workingDirectories.map((workingDirectory) => ({
-        code: exportFrom("./internal/a.ts"),
-        filename: index,
-        workingDirectory,
-      })),
-      invalid: workingDirectories.flatMap((workingDirectory) =>
-        ["../../lib/a.ts", "../other/a.ts"].map((source) => ({
-          code: exportFrom(source),
-          filename: index,
-          workingDirectory,
-          errors: [{ message: `export from ${source} re-exports ${OUTSIDE_LAYOUT}` }],
-        })),
-      ),
-    });
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const anExportInitializedToAnImportIsReported = Task.make({
-  name: "no-re-exports reports an exported variable declaration, such as export const or export let, when the initializer is an imported binding or a static member of one, or the declaration destructures one, naming the export and the binding, while export import x = ns.sub is not followed, and export import x = require() re-exports another module",
-  run: ruleTest("no-re-exports", {
-    valid: [
-      'import * as ns from "./ns.ts"; export const { run = fallback } = ns;',
-      'import * as ns from "./ns.ts"; export const { [key]: run, ...rest } = ns;',
-      'import { Schema } from "effect"; export const Id = Schema.String.pipe(Schema.brand("Id"));',
-      'import * as ns from "./ns.ts"; export import sub = ns.sub;',
-    ],
-    invalid: [
-      {
-        code: 'import { run } from "./run.ts"; export const started = run;',
-        errors: [{ message: initializedTo("started", "run", "./run.ts") }],
-      },
-      {
-        code: 'import { run } from "./run.ts"; export let started = run;',
-        errors: [{ message: initializedTo("started", "run", "./run.ts") }],
-      },
-      {
-        code: 'import * as ns from "./ns.ts"; export const started = ns.run, stopped = ns["stop"];',
-        errors: [
-          { message: initializedToMember("started", "ns.run", "ns", "./ns.ts") },
-          { message: initializedToMember("stopped", 'ns["stop"]', "ns", "./ns.ts") },
-        ],
-      },
-      {
-        code: 'import * as Schema from "effect/Schema"; export const Id = Schema.String;',
-        errors: [
-          { message: initializedToMember("Id", "Schema.String", "Schema", "effect/Schema") },
-        ],
-      },
-      {
-        code: 'import { Schema } from "effect"; export const Id = Schema.String;',
-        errors: [{ message: initializedToMember("Id", "Schema.String", "Schema", "effect") }],
-      },
-      {
-        code: 'import { run } from "./run.ts"; export { run as started };',
-        errors: [{ message: reExport("started", "run", "./run.ts") }],
-      },
-      {
-        code: 'import { handler } from "./handler.ts"; export const GET = handler satisfies (request: Request) => Response;',
-        errors: [{ message: initializedTo("GET", "handler", "./handler.ts") }],
-      },
-      {
-        code: 'import * as ns from "./ns.ts"; export const started = ns.run as () => void;',
-        errors: [{ message: initializedToMember("started", "ns.run", "ns", "./ns.ts") }],
-      },
-      {
-        code: 'import { handler } from "./handler.ts"; export default handler satisfies Handler;',
-        errors: [{ message: reExport("default", "handler", "./handler.ts") }],
-      },
-      {
-        code: 'import { handler } from "./handler.ts"; const GET = handler; export { GET };',
-        errors: [{ message: initializedTo("GET", "handler", "./handler.ts") }],
-      },
-      {
-        code: 'import * as ns from "./ns.ts"; const run = ns.run; export default run;',
-        errors: [{ message: initializedToMember("default", "ns.run", "ns", "./ns.ts") }],
-      },
-      {
-        code: 'import { handler } from "./handler.ts"; const first = handler; export const GET = first;',
-        errors: [{ message: initializedTo("GET", "handler", "./handler.ts") }],
-      },
-      {
-        code: 'import * as ns from "./ns.ts"; export const started = ns.group.run;',
-        errors: [{ message: initializedToMember("started", "ns.group.run", "ns", "./ns.ts") }],
-      },
-      {
-        code: 'import * as ns from "./ns.ts"; export const { run, stop: halt } = ns;',
-        errors: [
-          { message: initializedToMember("run", "ns.run", "ns", "./ns.ts") },
-          { message: initializedToMember("halt", "ns.stop", "ns", "./ns.ts") },
-        ],
-      },
-      {
-        code: 'import { TOOLS } from "./tools.ts"; export const { loud: { shout } } = TOOLS.groups;',
-        errors: [
-          {
-            message: initializedToMember("shout", "TOOLS.groups.loud.shout", "TOOLS", "./tools.ts"),
-          },
-        ],
-      },
-      {
-        code: 'import { config } from "./config.ts"; export const { "a-b": VALUE } = config;',
-        errors: [
-          { message: initializedToMember("VALUE", 'config["a-b"]', "config", "./config.ts") },
-        ],
-      },
-      {
-        code: 'export import values = require("./values.ts");',
-        errors: [{ message: "export import values re-exports another module" }],
-      },
-    ],
-  }),
-});
-
-export const aMemberIsNamedByItsKeyAsWritten = Task.make({
-  name: "no-re-exports follows an identifier, a string key or a template literal key without substitutions, and names a non-identifier export name as the source writes it and the member as the source writes it, with each line break printed as a backslash and n, while a numeric or bigint key, a template literal key with substitutions and array destructuring stay unfollowed",
-  run: ruleTest("no-re-exports", {
-    valid: [
-      'import { LIST } from "./list.ts"; const index = 0; export const FIRST = LIST[index];',
-      `import * as ns from "./ns.ts"; const key = "run"; export default ns[\`\${key}\`];`,
-      'import { LIST } from "./list.ts"; export const [FIRST] = LIST;',
-      ...[
-        "ns[+1n]",
-        "ns[0]",
-        "ns[1]",
-        "ns[99999999999999999999]",
-        "ns[ 1e21 ]",
-        "ns[0x10]",
-        "ns[1n]",
-        "ns[-1]",
-        "ns[+1]",
-        "ns[-1n]",
-      ].map((member) => `import * as ns from "./ns.ts"; export default ${member};`),
-    ],
-    invalid: [
-      {
-        code: 'import { LIST } from "./list.ts"; export const FIRST = LIST["0"];',
-        errors: [{ message: initializedToMember("FIRST", 'LIST["0"]', "LIST", "./list.ts") }],
-      },
-      {
-        code: 'import { config } from "./config.ts"; export const VALUE = config["a-b"];',
-        errors: [
-          { message: initializedToMember("VALUE", 'config["a-b"]', "config", "./config.ts") },
-        ],
-      },
-      {
-        code: 'import { config } from "./config.ts"; export default config[`a-b`];',
-        errors: [{ message: reExportMember("default", "config[`a-b`]", "config", "./config.ts") }],
-      },
-      {
-        code: 'import { config } from "./config.ts"; export default config["a\\"b"];',
-        errors: [
-          {
-            message: reExportMember("default", String.raw`config["a\"b"]`, "config", "./config.ts"),
-          },
-        ],
-      },
-      ...['ns["99999999999999999999"]', "ns.café"].map((member) => ({
-        code: `import * as ns from "./ns.ts"; export default ${member};`,
-        errors: [{ message: reExportMember("default", member, "ns", "./ns.ts") }],
-      })),
-      {
-        code: 'import * as ns from "./ns.ts"; export default ns // the member\n  .run;',
-        errors: [
-          {
-            message: reExportMember(
-              "default",
-              String.raw`ns // the member\n  .run`,
-              "ns",
-              "./ns.ts",
-            ),
-          },
-        ],
-      },
-      ...[
-        ["ns\n.run", String.raw`ns\n.run`],
-        ["ns // x\n.run", String.raw`ns // x\n.run`],
-        ['ns["a  b"]', 'ns["a  b"]'],
-        ['ns[\n  "run"\n]', String.raw`ns[\n  "run"\n]`],
-        ["ns \r\n\t.run", "ns \\n\t.run"],
-        ["ns\r.run", String.raw`ns\n.run`],
-        ["ns /* a */\n  .run", String.raw`ns /* a */\n  .run`],
-      ].map(([member = "", printed = ""]) => ({
-        code: `import * as ns from "./ns.ts"; export default ${member};`,
-        errors: [{ message: reExportMember("default", printed, "ns", "./ns.ts") }],
-      })),
-      {
-        code: 'import { run } from "./run.ts"; export { run as "a-b" };',
-        errors: [{ message: reExport('"a-b"', "run", "./run.ts") }],
-      },
-    ],
-  }),
-});
-
-export const theFormatConfigFileMayExportTheImportedFormatConfig = Task.make({
-  name: "no-re-exports lets oxfmt.config.ts export default the imported FORMAT_CONFIG, since the format-config check requires exactly that, while a default export there of any other import, even one renamed to FORMAT_CONFIG, and export default FORMAT_CONFIG in any other file, are still reported",
-  run: ruleTest("no-re-exports", {
-    valid: [
-      {
-        code: 'import { FORMAT_CONFIG } from "@sshkeda/check"; export default FORMAT_CONFIG;',
-        filename: "oxfmt.config.ts",
-      },
-    ],
-    invalid: [
-      {
-        code: 'import { FORMAT_CONFIG } from "@sshkeda/check"; export default FORMAT_CONFIG;',
-        filename: "src/oxfmt.ts",
-        errors: [{ message: reExport("default", "FORMAT_CONFIG", "@sshkeda/check") }],
-      },
-      {
-        code: 'import { lintConfig as FORMAT_CONFIG } from "@sshkeda/check"; export default FORMAT_CONFIG;',
-        filename: "oxfmt.config.ts",
-        errors: [{ message: reExport("default", "FORMAT_CONFIG", "@sshkeda/check") }],
-      },
-      {
-        code: 'import FORMAT_CONFIG from "./config.ts"; export default FORMAT_CONFIG;',
-        filename: "oxfmt.config.ts",
-        errors: [{ message: reExport("default", "FORMAT_CONFIG", "./config.ts") }],
-      },
-      {
-        code: 'import { lintConfig } from "@sshkeda/check"; export default lintConfig;',
-        filename: "oxfmt.config.ts",
-        errors: [{ message: reExport("default", "lintConfig", "@sshkeda/check") }],
-      },
-      {
-        code: 'import { FORMAT_CONFIG } from "@sshkeda/check"; export { FORMAT_CONFIG };',
-        filename: "oxfmt.config.ts",
-        errors: [{ message: reExport("FORMAT_CONFIG", "FORMAT_CONFIG", "@sshkeda/check") }],
-      },
-    ],
-  }),
-});
-
-const namespaceOf = (source: string) => `export * as Task from ${source} re-exports another module`;
 
 export const anIndexMayExportAChildModuleNamespace = Task.make({
-  name: "no-re-exports leaves export * as in an index to the re-exports check and rejects it in any other file, and the re-exports check lets any index namespace the index.ts or index.tsx of a module in its own lib/ exposing only its own unrenamed exports of files that resolve into its own internal/, while it refuses a namespace of a sibling index, a module nested deeper, an index that renames, uses export * or declares logic, or one whose internal/ path resolves into its shared/, by .. or by a symlink",
+  name: "Check accepts namespaces of child module indexes that expose their own unrenamed internal exports",
   run: Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
+    const project = yield* makeProject(
+      STRICT_COMPILER_OPTIONS,
+      { ".gitignore": "node_modules\n" },
+      undefined,
+      { include: ["**/*.ts", "**/*.tsx"], exclude: ["node_modules"] },
+    );
+    const { directory } = project;
     yield* writtenFiles(directory, {
       "package.json": '{"name":"namespace-sample"}',
       "src/index.ts": "",
@@ -953,59 +598,74 @@ export const anIndexMayExportAChildModuleNamespace = Task.make({
       "../shared/task.ts",
       path.join(directory, "src/lib/linked/internal/task.ts"),
     );
-    const filename = path.join(directory, "src/index.ts");
-    const childIndex = "./lib/task/index.ts";
-    yield* reExportsCheckTest({
-      valid: [
-        { filename, code: `export * as Task from "${childIndex}";` },
-        { filename, code: `export * from "${childIndex}";` },
-        { filename, code: 'export * as View from "./lib/view/index.tsx";' },
-        {
-          filename: path.join(directory, "src/index.tsx"),
-          code: 'export * as View from "./lib/view/index.tsx";',
-        },
-      ],
-      invalid: [
-        "./lib/task/internal/task.ts",
-        "./lib/renamed/index.ts",
-        "./lib/everything/index.ts",
-        "./lib/logic/index.ts",
-        "./sibling/index.ts",
-        "./lib/task/lib/deeper/index.ts",
-        "./lib/climbs/index.ts",
-        "./lib/linked/index.ts",
-      ].map((source) => ({
-        filename,
-        code: `export * as Task from "${source}";`,
-        errors: [{ message: namespaceOf(source) }],
-      })),
+    yield* fileSystem.writeFileString(
+      path.join(directory, "src/index.ts"),
+      [
+        'export * as Task from "./lib/task/index.ts";',
+        'export * from "./lib/task/index.ts";',
+        'export * as View from "./lib/view/index.tsx";',
+        ...[
+          "./lib/task/internal/task.ts",
+          "./lib/renamed/index.ts",
+          "./lib/everything/index.ts",
+          "./lib/logic/index.ts",
+          "./sibling/index.ts",
+          "./lib/task/lib/deeper/index.ts",
+          "./lib/climbs/index.ts",
+          "./lib/linked/index.ts",
+        ].map((source) => `export * as Task from "${source}";`),
+      ].join("\n"),
+    );
+    yield* writtenFiles(directory, {
+      "src/index.tsx": 'export * as View from "./lib/view/index.tsx";',
     });
-    yield* ruleTest("no-re-exports", {
-      valid: [
-        { filename, code: `export * as Task from "${childIndex}";` },
-        {
-          filename: path.join(directory, "src/lib/jobs/index.ts"),
-          code: `export * as Task from "${childIndex}";`,
-        },
-        {
-          filename: path.join(directory, "src/lib/jobs/index.tsx"),
-          code: 'export * as View from "./lib/view/index.tsx";',
-        },
-      ],
-      invalid: [
-        {
-          filename,
-          code: `export * from "${childIndex}";`,
-          errors: [{ message: `export * from ${childIndex} re-exports another module` }],
-        },
-        {
-          filename: path.join(directory, "src/task.ts"),
-          code: `export * as Task from "${childIndex}";`,
-          errors: [{ message: namespaceOf(childIndex) }],
-        },
+    const output = yield* runIndexCases(project);
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "checker-queries": "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] src/index.ts:4: import-boundaries ModuleInternalsImported: imports src/lib/task/internal/task.ts, inside module src/lib/task/, from outside it",
+        "error: [checker-queries] src/index.ts:9: import-boundaries ModuleInternalsImported: imports src/lib/task/lib/deeper/index.ts, inside module src/lib/task/, from outside it",
+        "error: [checker-queries] src/index.ts:11: export-placement UnusedExport: export Task is used by nothing",
+        "error: [checker-queries] src/index.ts:3: export-placement UnusedExport: export View is used by nothing",
+        "error: [checker-queries] src/index.tsx:1: export-placement UnusedExport: export View is used by nothing",
+        "error: [checker-queries] src/lib/climbs/index.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/climbs/internal/a.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/lib/climbs/shared/task.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/lib/climbs/index.ts",
+        "error: [checker-queries] src/lib/everything/internal/task.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/lib/everything/index.ts",
+        "error: [checker-queries] src/lib/linked/index.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/linked/internal/a.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/lib/linked/shared/task.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/lib/linked/index.ts",
+        "error: [checker-queries] src/lib/logic/index.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/renamed/index.ts:1: export-placement UnusedExport: export create is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/renamed/internal/task.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/lib/renamed/index.ts",
+        "error: [checker-queries] src/lib/task/index.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/task/index.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/task/internal/task.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/task/internal/task.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/task/lib/deeper/index.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/task/lib/deeper/internal/task.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/lib/task/lib/deeper/index.ts",
+        "error: [checker-queries] src/lib/view/index.tsx:1: export-placement UnusedExport: export make is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/lib/view/internal/view.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/lib/view/index.tsx",
+        "error: [checker-queries] src/sibling/index.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] src/sibling/internal/task.ts:1: export-placement UnusedExport: export make is used only by unreached code, such as src/sibling/index.ts",
+        "error: [checker-queries] src/index.ts:4: re-exports IndexReExportRefused: export * as Task from ./lib/task/internal/task.ts re-exports another module",
+        "error: [checker-queries] src/index.ts:5: re-exports IndexReExportRefused: export * as Task from ./lib/renamed/index.ts re-exports another module",
+        "error: [checker-queries] src/index.ts:6: re-exports IndexReExportRefused: export * as Task from ./lib/everything/index.ts re-exports another module",
+        "error: [checker-queries] src/index.ts:7: re-exports IndexReExportRefused: export * as Task from ./lib/logic/index.ts re-exports another module",
+        "error: [checker-queries] src/index.ts:8: re-exports IndexReExportRefused: export * as Task from ./sibling/index.ts re-exports another module",
+        "error: [checker-queries] src/index.ts:9: re-exports IndexReExportRefused: export * as Task from ./lib/task/lib/deeper/index.ts re-exports another module",
+        "error: [checker-queries] src/index.ts:10: re-exports IndexReExportRefused: export * as Task from ./lib/climbs/index.ts re-exports another module",
+        "error: [checker-queries] src/index.ts:11: re-exports IndexReExportRefused: export * as Task from ./lib/linked/index.ts re-exports another module",
+        "error: [checker-queries] src/lib/renamed/index.ts:1: re-exports IndexReExportRefused: export from ./internal/task.ts renames make to create",
       ],
     });
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+  }).pipe(Effect.scoped),
 });
 
 const NAMESPACED_CHILD_MODULE = {
@@ -1017,82 +677,140 @@ const NAMESPACED_CHILD_MODULE = {
   "src/index.ts": 'export * as Task from "./lib/task/index.ts";\n',
 };
 
-const refusedReExportsIn = (manifest: string) =>
-  Effect.gen(function* () {
-    const { tsconfigFile } = yield* makeProject(REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT, {
-      ...NAMESPACED_CHILD_MODULE,
-      "package.json": manifest,
-    });
-    return yield* findIndexReExportViolations(tsconfigFile).pipe(
-      Effect.as(new Array<string>()),
-      Effect.catchTag("IndexReExportsRefused", ({ violations }) =>
-        Effect.succeed(violations.map(({ location, judgment }) => `${location} ${judgment}`)),
-      ),
-    );
-  });
-
-export const theReExportsCheckAllowsChildNamespacesInEveryIndex = Task.make({
-  name: "the re-exports check allows a child module namespace in every index, with an exports field, with a main field or with no package entry field",
+export const checksEveryIndexAndSkipsGeneratedIndexes = Task.make({
+  name: "Check judges each index, exempts generated indexes, and accepts child namespaces with or without a package entry",
   run: Effect.gen(function* () {
-    const byExports = yield* refusedReExportsIn(
-      '{ "name": "checked", "type": "module", "exports": { ".": "./src/index.ts" } }\n',
-    );
-    const byMain = yield* refusedReExportsIn(
-      '{ "name": "checked", "type": "module", "main": "./src/index.ts" }\n',
-    );
-    const withoutEntries = yield* refusedReExportsIn('{ "name": "checked", "type": "module" }\n');
-    expect(byExports).toEqual([]);
-    expect(byMain).toEqual([]);
-    expect(withoutEntries).toEqual([]);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const theReExportsCheckJudgesEveryIndexOfTheProject = Task.make({
-  name: "the re-exports check judges the export from and export * as of every index file the project checks, reads each file without blocking, and names each refused export by its file and line, while non-index files are left to no-re-exports",
-  run: Effect.gen(function* () {
-    const { tsconfigFile } = yield* makeProject(REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT, {
-      "src/m/index.ts":
-        'export { run } from "./internal/a.ts";\nexport { run as start } from "./a.ts";\n',
-      "src/m/internal/a.ts": RUN,
-      "src/m/a.ts": RUN,
-      "src/n/index.ts":
-        'export { run as start } from "./internal/a.ts";\nexport * as M from "../m/index.ts";\n',
-      "src/n/internal/a.ts": RUN,
-      "src/other.ts": 'export { run } from "./m/a.ts";\n',
-    });
-    const refused = yield* findIndexReExportViolations(tsconfigFile).pipe(
-      Effect.as(new Array<string>()),
-      Effect.catchTag("IndexReExportsRefused", ({ violations }) =>
-        Effect.succeed(violations.map(({ location, judgment }) => `${location} ${judgment}`)),
-      ),
-    );
-    expect(refused).toEqual([
-      `src/m/index.ts:2 export from ./a.ts re-exports ${OUTSIDE_LAYOUT}`,
-      "src/n/index.ts:1 export from ./internal/a.ts renames run to start",
-      "src/n/index.ts:2 export * as M from ../m/index.ts re-exports another module",
-    ]);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const theReExportsCheckSkipsGeneratedIndexes = Task.make({
-  name: "the re-exports check skips an index file granted isGeneratedByATool, as the lint rules do, and still judges the other index files",
-  run: Effect.gen(function* () {
-    const { tsconfigFile } = yield* makeProject(
-      REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT,
-      {
-        "src/index.ts": 'export { run } from "./generated.ts";\n',
-        "src/generated.ts": RUN,
-        "src/m/index.ts": 'export { run } from "./a.ts";\n',
-        "src/m/a.ts": RUN,
+    const output = yield* checkOutput({
+      selectors: ["checker-queries"],
+      files: {
+        ...nestedCheckFiles("exports-entry", {
+          ...NAMESPACED_CHILD_MODULE,
+          "package.json": {
+            name: "exports-entry",
+            type: "module",
+            exports: { ".": "./src/index.ts" },
+          },
+        }),
+        ...nestedCheckFiles("main-entry", NAMESPACED_CHILD_MODULE),
+        ...nestedCheckFiles("no-entry", {
+          ...NAMESPACED_CHILD_MODULE,
+          "package.json": { name: "no-entry", type: "module" },
+        }),
+        ...nestedCheckFiles("judged-indexes", {
+          "package.json": { name: "judged-indexes", type: "module" },
+          "src/m/index.ts":
+            'export { run } from "./internal/a.ts";\nexport { run as start } from "./a.ts";\n',
+          "src/m/internal/a.ts": RUN,
+          "src/m/a.ts": RUN,
+          "src/n/index.ts":
+            'export { run as start } from "./internal/a.ts";\nexport * as M from "../m/index.ts";\n',
+          "src/n/internal/a.ts": RUN,
+          "src/other.ts": 'export { run } from "./m/a.ts";\n',
+        }),
+        ...nestedCheckFiles(
+          "generated-index",
+          {
+            "src/index.ts": 'export { run } from "./generated.ts";\n',
+            "src/generated.ts": RUN,
+            "src/m/index.ts": 'export { run } from "./a.ts";\n',
+            "src/m/a.ts": RUN,
+          },
+          { lintConfig: '{ "src/index.ts": { permissions: ["isGeneratedByATool"] } }' },
+        ),
       },
-      'lintConfig({ "src/index.ts": { allow: ["isGeneratedByATool"] } })',
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "checker-queries": "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] cases/exports-entry/src/lib/jobs/index.ts:1: export-placement UnusedExport: export Task is used by nothing",
+        "error: [checker-queries] cases/exports-entry/src/lib/jobs/lib/task/index.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/lib/jobs/index.ts",
+        "error: [checker-queries] cases/exports-entry/src/lib/jobs/lib/task/internal/task.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/lib/jobs/lib/task/index.ts",
+        "error: [checker-queries] cases/generated-index/src/m/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/m/index.ts",
+        "error: [checker-queries] cases/generated-index/src/m/index.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] cases/generated-index/src/generated.ts: export-placement FileOutsideModuleLayout: sits directly in the module src/, not in its internal/ or shared/",
+        "error: [checker-queries] cases/generated-index/src/m/index.ts:1: re-exports IndexReExportRefused: export from ./a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] cases/judged-indexes/src/other.ts:1: import-boundaries ModuleInternalsImported: imports src/m/a.ts, inside module src/m/, from outside it",
+        "error: [checker-queries] cases/judged-indexes/src/m/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/m/index.ts",
+        "error: [checker-queries] cases/judged-indexes/src/m/index.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/n/index.ts",
+        "error: [checker-queries] cases/judged-indexes/src/m/index.ts:2: export-placement UnusedExport: export start is used only by unreached code, such as src/n/index.ts",
+        "error: [checker-queries] cases/judged-indexes/src/m/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/m/index.ts",
+        "error: [checker-queries] cases/judged-indexes/src/n/index.ts:1: export-placement UnusedExport: export start is used by nothing",
+        "error: [checker-queries] cases/judged-indexes/src/n/index.ts:2: export-placement UnusedExport: export M is used by nothing",
+        "error: [checker-queries] cases/judged-indexes/src/n/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/n/index.ts",
+        "error: [checker-queries] cases/judged-indexes/src/other.ts:1: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] cases/judged-indexes/src/m/index.ts:2: re-exports IndexReExportRefused: export from ./a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] cases/judged-indexes/src/n/index.ts:1: re-exports IndexReExportRefused: export from ./internal/a.ts renames run to start",
+        "error: [checker-queries] cases/judged-indexes/src/n/index.ts:2: re-exports IndexReExportRefused: export * as M from ../m/index.ts re-exports another module",
+        "error: [checker-queries] cases/main-entry/src/lib/jobs/index.ts:1: export-placement UnusedExport: export Task is used by nothing",
+        "error: [checker-queries] cases/main-entry/src/lib/jobs/lib/task/index.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/lib/jobs/index.ts",
+        "error: [checker-queries] cases/main-entry/src/lib/jobs/lib/task/internal/task.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/lib/jobs/lib/task/index.ts",
+        "error: [checker-queries] cases/no-entry/src/index.ts:1: export-placement UnusedExport: export Task is used by nothing",
+        "error: [checker-queries] cases/no-entry/src/lib/jobs/index.ts:1: export-placement UnusedExport: export Task is used by nothing",
+        "error: [checker-queries] cases/no-entry/src/lib/jobs/lib/task/index.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/lib/jobs/index.ts",
+        "error: [checker-queries] cases/no-entry/src/lib/jobs/lib/task/internal/task.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/lib/jobs/lib/task/index.ts",
+        "error: [checker-queries] cases/no-entry/src/lib/task/index.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/index.ts",
+        "error: [checker-queries] cases/no-entry/src/lib/task/internal/task.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/lib/task/index.ts",
+      ],
+    });
+  }),
+});
+
+export const resolvesIndexesWithinTheGitCheckout = Task.make({
+  name: "Check judges index re-exports within Git even with a malformed manifest above the checkout",
+  run: Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const parent = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
+    yield* writtenFiles(parent, { "package.json": "{ broken\n" });
+    const project = yield* makeProject(
+      STRICT_COMPILER_OPTIONS,
+      {
+        ".gitignore": "node_modules\noxlint.config.ts\n",
+        "package.json": { private: true },
+        "src/package.json": { type: "module" },
+        "lib/a.ts": RUN,
+        "src/other/a.ts": RUN,
+        "src/m/internal/a.ts": RUN,
+        "src/m/index.ts": [
+          exportFrom("./internal/a.ts"),
+          exportFrom("../../lib/a.ts"),
+          exportFrom("../other/a.ts"),
+        ].join("\n"),
+      },
+      undefined,
+      { exclude: ["node_modules", "oxlint.config.ts"] },
+      parent,
     );
-    const refused = yield* findIndexReExportViolations(tsconfigFile).pipe(
-      Effect.as(new Array<string>()),
-      Effect.catchTag("IndexReExportsRefused", ({ violations }) =>
-        Effect.succeed(violations.map(({ location, judgment }) => `${location} ${judgment}`)),
-      ),
-    );
-    expect(refused).toEqual([`src/m/index.ts:1 export from ./a.ts re-exports ${OUTSIDE_LAYOUT}`]);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+    const output = yield* checkOutput({
+      ...project,
+      selectors: ["checker-queries"],
+      paths: [[parent, "<parent>"]],
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "checker-queries": "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        'error: Expected string but found "broken"',
+        "    at <parent>/package.json:1:3",
+        'error: Expected string but found "broken"',
+        "    at <parent>/package.json:1:3",
+        "error: [checker-queries] lib/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/m/index.ts",
+        "error: [checker-queries] src/m/index.ts:3: export-placement UnusedExport: export run is used by nothing",
+        "error: [checker-queries] src/m/internal/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/m/index.ts",
+        "error: [checker-queries] src/other/a.ts:1: export-placement UnusedExport: export run is used only by unreached code, such as src/m/index.ts",
+        "error: [checker-queries] src/m/index.ts:2: re-exports IndexReExportRefused: export from ../../lib/a.ts re-exports a file outside this index's own internal/ and shared/",
+        "error: [checker-queries] src/m/index.ts:3: re-exports IndexReExportRefused: export from ../other/a.ts re-exports a file outside this index's own internal/ and shared/",
+      ],
+    });
+  }).pipe(Effect.scoped),
 });

@@ -1,175 +1,62 @@
 import { Effect, FileSystem, Path, Result, Schema } from "effect";
-import { parseSync } from "oxc-parser";
 
-import { fileNameOf, isWithin } from "../../../../../shared/match-file-names-and-path-prefixes.ts";
-import { TEST_DIRECTORY } from "../../../../../shared/test-home-directories.ts";
+import { PACKAGE_MANIFEST_FILE } from "../../../../../shared/config-file-names.ts";
 import {
   isFileSpecifier,
+  fileNameOf,
+} from "../../../../../shared/match-file-names-and-path-prefixes.ts";
+import { URL_REQUESTS } from "../../../../../shared/module-request-syntax.ts";
+import type { ModuleRequestUnresolvable } from "../../../../../shared/project-input-errors.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { ProjectModel } from "../../../shared/build-the-project-model.ts";
+import {
   isScript,
-  directoriesNestedInLayoutDirectoriesOf,
   moduleDirectoriesAmong,
   packagePathOf,
-  repeatsSourceNeverImportsScripts,
-  SOURCE_NEVER_IMPORTS_SCRIPTS,
 } from "../../../shared/classify-files-by-role.ts";
-import { lineNumbersIn } from "../../../shared/count-the-line-of-an-offset.ts";
-import {
-  moduleRequestsIn,
-  moduleUrlMisusesIn,
-  URL_REQUESTS,
-} from "../../../shared/find-module-requests.ts";
-import type { MODULE_REQUEST_KINDS } from "../../../shared/find-module-requests.ts";
-import { PACKAGE_MANIFEST_FILE } from "../../../shared/find-named-package-manifests.ts";
 import { ignoredPackagePathsAmong } from "../../../shared/list-ignored-files-imported-by-source.ts";
-import { loadedLintConfigIn } from "../../../shared/load-the-lint-config.ts";
-import { PackageManifestFieldInvalid } from "../../../shared/project-config-and-tool-errors.ts";
 import {
-  checkedSourceFiles,
   includedFiles,
+  openTypeScriptProjects,
   programFiles,
   CUSTOM_CONDITIONS,
   effectiveCompilerOptions,
 } from "../../../shared/query-the-typescript-project.ts";
-import { packageManifestObject } from "../../../shared/read-package-manifest-object.ts";
-import { resolveModuleRequest } from "../../../shared/resolve-module-requests.ts";
-import { importPolicyOf } from "./decide-what-each-home-may-import.ts";
-import { packageRequestBehindSubpathImport } from "./find-subpath-import-targets.ts";
-import { whatHidesTheImport } from "./find-what-hides-an-import.ts";
-import type { IMPORT_BOUNDARY_VIOLATION } from "./import-boundary-errors.ts";
-import {
-  CannotImportCrossed,
-  DevDependencyImported,
-  ImportBoundariesCrossed,
-  ImportOutsidePackage,
-  ModuleInternalsImported,
-  PlainDirectoryImported,
-  PrivateCodeImported,
+import { importMetaFactsByFile } from "./find-module-filenames-used-to-build-paths.ts";
+import { dependencyNamesIn } from "./read-import-dependency-names.ts";
+
+const { importBoundaries } = RULE_REGISTRY;
+const { violation: IMPORT_BOUNDARY_VIOLATION, restrictions } = importBoundaries;
+const {
   ImportCaseMismatch,
+  ImportOutsidePackage,
   ImportOfMissingIgnoredFile,
   ImportResolvesToNoFile,
-  ModulePathFromDirectory,
-  ModuleUrlNotInline,
-  ModuleUrlPassedToFunction,
-  TestImported,
-} from "./import-boundary-errors.ts";
+} = importBoundaries.resolution;
+const { DevDependencyImported, TestImported } = importBoundaries.visibility;
 
 const NODE_MODULES_DIRECTORY = "node_modules";
-const REQUESTS_BUN_CHECK_RESOLVES = new Set<(typeof MODULE_REQUEST_KINDS)[number]>([
-  "static",
-  "type",
-  "dynamic",
-]);
 
-const BARE_PACKAGE_NAME = /^(?:@[^/]+\/)?[^/.][^/]*/u;
-
-const importsPackageEntry = (
-  specifier: string,
-  resolved: NonNullable<Effect.Success<ReturnType<typeof resolveModuleRequest>>>,
+const resultOfResolving = <Resolved, Requirements>(
+  resolving: Effect.Effect<Resolved, ModuleRequestUnresolvable, Requirements>,
 ) =>
-  !isFileSpecifier(specifier) &&
-  resolved.packageName !== null &&
-  BARE_PACKAGE_NAME.exec(specifier)?.[0] === resolved.packageName &&
-  (resolved.packageHasExports || specifier === resolved.packageName);
+  resolving.pipe(
+    Effect.map(Result.succeed),
+    Effect.catchTag("ModuleRequestUnresolvable", (unresolvable) =>
+      Effect.succeed(Result.fail(unresolvable)),
+    ),
+  );
 
-const DEPENDENCY_LIST = Schema.optionalKey(Schema.Record(Schema.String, Schema.Json));
-const DEPENDENCY_LISTS = Schema.Struct({
-  dependencies: DEPENDENCY_LIST,
-  devDependencies: DEPENDENCY_LIST,
-  peerDependencies: DEPENDENCY_LIST,
-  optionalDependencies: DEPENDENCY_LIST,
-});
-
-const dependencyNamesIn = (packageDirectory: string) =>
+export const findImportBoundaryViolations = (
+  projectFile: string,
+  openedProjects?: Effect.Effect<Effect.Success<ReturnType<typeof openTypeScriptProjects>>>,
+) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const manifestFile = path.join(packageDirectory, PACKAGE_MANIFEST_FILE);
-    const manifest = yield* Effect.fromResult(
-      packageManifestObject(manifestFile, yield* fileSystem.readFileString(manifestFile)),
-    );
-    const lists = yield* Schema.decodeEffect(DEPENDENCY_LISTS)(manifest).pipe(
-      Effect.mapError(
-        (error) => new PackageManifestFieldInvalid({ path: manifestFile, reason: error.message }),
-      ),
-    );
-    const installedWithThePackage = new Set(
-      [lists.dependencies, lists.peerDependencies, lists.optionalDependencies].flatMap((list) =>
-        Object.keys(list ?? {}),
-      ),
-    );
-    const development = Object.keys(lists.devDependencies ?? {});
-    return {
-      declared: new Set([...installedWithThePackage, ...development]),
-      devOnly: new Set(development.filter((name) => !installedWithThePackage.has(name))),
-    };
-  });
-
-const SCRIPT_EXTENSION = /\.[cm]?[jt]sx?$/u;
-const withoutScriptExtension = (file: string) => file.replace(SCRIPT_EXTENSION, "");
-
-const visibilityViolationOf = (
-  importerPath: string,
-  importedPath: string,
-  moduleDirectories: ReadonlySet<string>,
-  location: string,
-  otherPackageDirectory: string | undefined,
-) => {
-  const hidden = whatHidesTheImport(
-    importerPath,
-    importedPath,
-    moduleDirectories,
-    otherPackageDirectory,
-  );
-  if (hidden === undefined) {
-    return;
-  }
-  const isHiddenByAModuleOrPackage = hidden.hiddenBy === "module" || hidden.hiddenBy === "package";
-  if (isHiddenByAModuleOrPackage) {
-    return new ModuleInternalsImported({
-      location,
-      importedPath,
-      module: hidden.directory,
-      kind: hidden.hiddenBy,
-    });
-  }
-  if (hidden.hiddenBy === "internal") {
-    return new PrivateCodeImported({
-      location,
-      importedPath,
-      directory: hidden.directory,
-      module: hidden.parent,
-    });
-  }
-  const isReportedByTheLayoutCheck = directoriesNestedInLayoutDirectoriesOf(importedPath).includes(
-    hidden.directory,
-  );
-  if (isReportedByTheLayoutCheck) {
-    return;
-  }
-  return new PlainDirectoryImported({
-    location,
-    importedPath,
-    directory: hidden.directory,
-    parent: hidden.parent,
-  });
-};
-
-export const findImportBoundaryViolations = (projectFile: string) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const grants = yield* loadedLintConfigIn(path.dirname(projectFile));
-    const boundaries = [
-      SOURCE_NEVER_IMPORTS_SCRIPTS,
-      ...grants
-        .map((grant) => ({
-          path: grant.path,
-          cannotImport: grant.cannotImport.filter(
-            (target) => !repeatsSourceNeverImportsScripts(grant.path, target),
-          ),
-        }))
-        .filter((boundary) => boundary.cannotImport.length > 0),
-    ];
+    const project = yield* ProjectModel;
+    const { grants } = yield* project.lintConfigIn(path.dirname(projectFile));
+    const boundaries = restrictions.boundariesFor(grants);
     const packageDirectory = yield* fileSystem.realPath(path.dirname(projectFile));
     const { customConditions = [] } = yield* Schema.decodeEffect(CUSTOM_CONDITIONS)(
       yield* effectiveCompilerOptions(projectFile),
@@ -178,14 +65,18 @@ export const findImportBoundaryViolations = (projectFile: string) =>
       const relativePath = path.relative(packageDirectory, fileName);
       const segments = relativePath.split(path.sep);
       if (segments.includes(NODE_MODULES_DIRECTORY)) {
-        return { installed: true } as const;
+        return { scope: "installed" } as const;
       }
       const isOutsideThePackage = relativePath.startsWith("..") || path.isAbsolute(relativePath);
-      return isOutsideThePackage
-        ? ({ outside: true } as const)
-        : ({ packagePath: segments.join("/") } as const);
+      if (isOutsideThePackage) {
+        return { scope: "outside" } as const;
+      }
+      const packagePath = segments.join("/");
+      return { scope: "local", packagePath, kind: project.fileKindOf(packagePath) } as const;
     };
-    const checkedFiles = yield* checkedSourceFiles(projectFile);
+    const checkedFiles = yield* project.checkedSourceFilesFor(projectFile);
+    const projects = yield* openedProjects ?? openTypeScriptProjects(projectFile);
+    const importMetaFacts = yield* importMetaFactsByFile(packageDirectory, projects);
     const dependencies = yield* dependencyNamesIn(packageDirectory);
     const typeCheckedFiles = new Set(yield* programFiles(projectFile));
     const includedByTheProject = yield* includedFiles(projectFile);
@@ -207,44 +98,28 @@ export const findImportBoundaryViolations = (projectFile: string) =>
           found.push(violation);
         };
         const unresolvedInFile = new Array<(typeof unresolved)[number]>();
-        const text = yield* fileSystem.readFileString(path.join(packageDirectory, displayName));
-        const parsed = parseSync(displayName, text);
-        const lineAt = lineNumbersIn(text);
-        const policy = importPolicyOf(displayName);
-        const bans = boundaries.flatMap((boundary) =>
-          isWithin(displayName, boundary.path)
-            ? boundary.cannotImport
-                .filter((target) => !isWithin(displayName, target))
-                .map((target) => ({
-                  target,
-                  grantPath: boundary.path,
-                  isBuiltIn: boundary === SOURCE_NEVER_IMPORTS_SCRIPTS,
-                }))
-            : [],
-        );
-        if (policy.checksModuleUrls) {
-          const { misuses, directoryPaths } = moduleUrlMisusesIn(parsed);
-          for (const { start, ...misuse } of misuses) {
-            const location = `${displayName}:${lineAt(start)}`;
-            add(
-              "callee" in misuse
-                ? new ModuleUrlPassedToFunction({ location, callee: misuse.callee })
-                : new ModuleUrlNotInline({ location, usage: misuse.usage }),
-            );
-          }
-          for (const { start, property } of directoryPaths) {
-            add(
-              new ModulePathFromDirectory({
-                location: `${displayName}:${lineAt(start)}`,
-                property,
-              }),
-            );
-          }
-        }
         const importingFile = path.join(packageDirectory, displayName);
-        const { requests, reportedByNoRequireImports } = moduleRequestsIn(parsed);
-        for (const request of requests) {
-          if (request.kind === "build") {
+        const { parsed, lineAt, moduleRequests } = yield* project.sourceAt(importingFile);
+        const kind = project.fileKindOf(displayName);
+        const policy = importBoundaries.policyByKind[kind];
+        const bans = restrictions.bansForImporter(boundaries, displayName, kind);
+        const typedFacts = importMetaFacts.get(displayName);
+        found.push(
+          ...importBoundaries.urls.violationsIn(
+            parsed,
+            (start) => `${displayName}:${lineAt(start)}`,
+            typedFacts,
+          ),
+        );
+        const { requests, reportedByNoRequireImports } = yield* moduleRequests;
+        const aliasedResolutions = (typedFacts?.literalResolutions ?? []).map(
+          ({ start, specifier }) => ({ kind: "resolve" as const, specifier, start }),
+        );
+        for (const request of [...requests, ...aliasedResolutions]) {
+          const isWriteDestination =
+            request.kind === "url" && (typedFacts?.writeDestinations.has(request.start) ?? false);
+          const isNoImport = request.kind === "build" || isWriteDestination;
+          if (isNoImport) {
             continue;
           }
           const resolvesAPackage =
@@ -256,14 +131,22 @@ export const findImportBoundaryViolations = (projectFile: string) =>
           }
           const location = `${displayName}:${lineAt(request.start)}`;
           const isTypeChecked =
-            REQUESTS_BUN_CHECK_RESOLVES.has(request.kind) && typeCheckedFiles.has(displayName);
+            importBoundaries.checksResolutionOf(request.kind) && typeCheckedFiles.has(displayName);
           const specifierText = request.specifier;
-          const resolved = yield* resolveModuleRequest({
+          const resolution = {
             request: specifierText,
             importingFile,
             customConditions,
             projectDirectory: packageDirectory,
-          });
+          };
+          const resolvedOrUnresolvable = yield* resultOfResolving(
+            project.resolveModuleRequest(resolution),
+          );
+          if (Result.isFailure(resolvedOrUnresolvable)) {
+            add(resolvedOrUnresolvable.failure);
+            continue;
+          }
+          const resolved = resolvedOrUnresolvable.success;
           if (resolved === undefined) {
             if (isFileSpecifier(specifierText)) {
               unresolvedInFile.push({
@@ -280,16 +163,12 @@ export const findImportBoundaryViolations = (projectFile: string) =>
             }
             continue;
           }
-          const written = withoutScriptExtension(
-            path.resolve(path.dirname(importingFile), specifierText),
-          );
-          const actual = withoutScriptExtension(resolved.file);
+          const written = path.resolve(path.dirname(importingFile), specifierText);
           const importedFile = path.relative(packageDirectory, resolved.file);
           const differsFromWrittenPathOnlyInCase =
             !(isTypeChecked && includedByTheProject.has(importedFile)) &&
             isFileSpecifier(specifierText) &&
-            !actual.startsWith(written) &&
-            actual.toLowerCase().startsWith(written.toLowerCase());
+            importBoundaries.isCaseMismatch(written, resolved.file);
           if (differsFromWrittenPathOnlyInCase) {
             add(
               new ImportCaseMismatch({
@@ -301,7 +180,7 @@ export const findImportBoundaryViolations = (projectFile: string) =>
           }
           const isUrlLoad = request.kind === "url" || request.kind === "launch";
           const { packageName, packageRoot } = resolved;
-          const requestedPackage = BARE_PACKAGE_NAME.exec(specifierText)?.[0];
+          const requestedPackage = importBoundaries.barePackageOf(specifierText);
           const isDeclaredDependency =
             requestedPackage !== undefined && dependencies.declared.has(requestedPackage);
           const dependencyName = isDeclaredDependency ? requestedPackage : packageName;
@@ -321,17 +200,19 @@ export const findImportBoundaryViolations = (projectFile: string) =>
             );
           }
           const place = placeOf(resolved.file);
-          const packageRequest = yield* packageRequestBehindSubpathImport({
-            request: specifierText,
-            importingFile,
-            customConditions,
-            projectDirectory: packageDirectory,
-          });
-          const importedThroughPackage = importsPackageEntry(
+          const packageRequestOrUnresolvable = yield* resultOfResolving(
+            project.packageRequestBehindSubpathImport(resolution),
+          );
+          if (Result.isFailure(packageRequestOrUnresolvable)) {
+            add(packageRequestOrUnresolvable.failure);
+            continue;
+          }
+          const packageRequest = packageRequestOrUnresolvable.success;
+          const importedThroughPackage = importBoundaries.importsPackageEntry(
             packageRequest ?? specifierText,
             resolved,
           );
-          const importsFileOutsidePackage = "outside" in place && !importedThroughPackage;
+          const importsFileOutsidePackage = place.scope === "outside" && !importedThroughPackage;
           if (importsFileOutsidePackage) {
             add(
               new ImportOutsidePackage({
@@ -341,22 +222,21 @@ export const findImportBoundaryViolations = (projectFile: string) =>
               }),
             );
           }
-          if (!("packagePath" in place)) {
+          if (place.scope !== "local") {
             continue;
           }
           const importedPath = place.packagePath;
-          const isRefusedTestImport =
-            isWithin(importedPath, TEST_DIRECTORY) && !policy.mayImportTests;
+          const isRefusedTestImport = place.kind === "test" && !policy.mayImportTests;
           if (isRefusedTestImport) {
             add(new TestImported({ location, importedPath }));
           }
           if (isUrlLoad) {
             continue;
           }
-          const crossedBans = bans.filter((candidate) => isWithin(importedPath, candidate.target));
+          const crossedBans = restrictions.crossedBans(bans, importedPath, place.kind);
           for (const ban of crossedBans) {
             add(
-              new CannotImportCrossed({
+              new restrictions.Crossed({
                 location,
                 importedPath,
                 grantPath: ban.grantPath,
@@ -375,12 +255,13 @@ export const findImportBoundaryViolations = (projectFile: string) =>
             fileNameOf(importedPath) === PACKAGE_MANIFEST_FILE ||
             policy.seesPastModuleBoundaries({
               path: importedPath,
+              kind: place.kind,
               isInAnotherPackage: isResolvedIntoAnotherPackage,
               moduleDirectories,
             });
           const hidden = isExemptFromVisibilityCheck
             ? undefined
-            : visibilityViolationOf(
+            : importBoundaries.visibilityViolationOf(
                 displayName,
                 importedPath,
                 moduleDirectories,
@@ -395,22 +276,10 @@ export const findImportBoundaryViolations = (projectFile: string) =>
         }
         return { found, unresolvedInFile };
       });
-    const scannedFiles = yield* Effect.forEach(
-      checkedFiles,
-      (displayName) =>
-        violationsIn(displayName).pipe(
-          Effect.map(Result.succeed),
-          Effect.catchTag("ModuleRequestUnresolvable", (unresolvable) =>
-            Effect.succeed(Result.fail(unresolvable)),
-          ),
-        ),
-      { concurrency: "unbounded" },
-    );
-    for (const scanned of scannedFiles) {
-      if (Result.isFailure(scanned)) {
-        return yield* scanned.failure;
-      }
-      const { found, unresolvedInFile } = scanned.success;
+    const scannedFiles = yield* Effect.forEach(checkedFiles, violationsIn, {
+      concurrency: "unbounded",
+    });
+    for (const { found, unresolvedInFile } of scannedFiles) {
       for (const violation of found) {
         addViolation(violation);
       }
@@ -438,6 +307,6 @@ export const findImportBoundaryViolations = (projectFile: string) =>
       }
     }
     if (violations.size > 0) {
-      return yield* new ImportBoundariesCrossed({ violations: [...violations.values()] });
+      return yield* new importBoundaries.Failure({ violations: [...violations.values()] });
     }
   }).pipe(Effect.scoped);

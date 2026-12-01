@@ -4,17 +4,13 @@ import { Array as Arrays, Effect, Path } from "effect";
 import type { PlatformError } from "effect";
 
 import { projectDirectory } from "../../project-directory/index.ts";
+import { ProjectModel } from "./build-the-project-model.ts";
 import { startDirectory } from "./declare-start-directory-task.ts";
-import { listedPackageFiles } from "./list-package-files.ts";
+import { nestedPackageDirectoriesWithARun } from "./list-package-files.ts";
 import { quietViolations } from "./print-failures-and-keep-detail-in-the-trace.ts";
 import { locatedFromTheProject, printedFromTheProject } from "./report-paths-from-the-project.ts";
 
 const CHECKED_PACKAGE = ".";
-
-const INSTALLED_PACKAGES_DIRECTORY = "node_modules";
-
-const isInstalledPackage = (packageDirectory: string) =>
-  packageDirectory.split("/").includes(INSTALLED_PACKAGES_DIRECTORY);
 
 const locationInPackage = (
   pathModule: Path.Path,
@@ -55,10 +51,10 @@ export const distinctPrintedErrors = (printables: readonly PrintableError[]) => 
 };
 
 export const packageDirectoriesIn = (directory: string) =>
-  listedPackageFiles(directory, []).pipe(
+  ProjectModel.use((project) => project.inventoryIn(directory)).pipe(
     Effect.map(({ nestedPackageDirectories }) => [
       CHECKED_PACKAGE,
-      ...nestedPackageDirectories.filter((nested) => !isInstalledPackage(nested)),
+      ...nestedPackageDirectoriesWithARun(nestedPackageDirectories),
     ]),
   );
 

@@ -1,83 +1,14 @@
 import type { Context, CreateRule, ESTree } from "@oxlint/plugins";
 import { Schema } from "effect";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { decodeRuleOptions, ruleOptionsJsonSchema } from "./describe-and-decode-rule-options.ts";
 import { identifierWords } from "./split-names-into-words.ts";
 import { declaredNameListeners } from "./visit-every-declared-name.ts";
 
 const TWO_WORDS = 2;
 
-const ABBREVIATIONS: ReadonlyMap<string, string> = new Map([
-  ["arg", "argument"],
-  ["args", "arguments"],
-  ["arr", "array"],
-  ["attr", "attribute"],
-  ["btn", "button"],
-  ["calc", "calculate"],
-  ["cb", "callback"],
-  ["cfg", "config"],
-  ["cnt", "count"],
-  ["col", "column"],
-  ["conf", "config"],
-  ["coord", "coordinate"],
-  ["ctx", "context"],
-  ["cur", "current"],
-  ["curr", "current"],
-  ["cwd", "workingDirectory"],
-  ["db", "database"],
-  ["decl", "declaration"],
-  ["def", "definition"],
-  ["dep", "dependency"],
-  ["dest", "destination"],
-  ["dir", "directory"],
-  ["dst", "destination"],
-  ["el", "element"],
-  ["elem", "element"],
-  ["env", "environment"],
-  ["err", "error"],
-  ["evt", "event"],
-  ["expr", "expression"],
-  ["fmt", "format"],
-  ["fn", "function"],
-  ["fs", "fileSystem"],
-  ["idx", "index"],
-  ["img", "image"],
-  ["impl", "implementation"],
-  ["info", "information"],
-  ["init", "initialize"],
-  ["len", "length"],
-  ["lib", "library"],
-  ["mgr", "manager"],
-  ["msg", "message"],
-  ["num", "number"],
-  ["obj", "object"],
-  ["opt", "option"],
-  ["opts", "options"],
-  ["param", "parameter"],
-  ["params", "parameters"],
-  ["pkg", "package"],
-  ["pos", "position"],
-  ["prev", "previous"],
-  ["prop", "property"],
-  ["props", "properties"],
-  ["pt", "point"],
-  ["rect", "rectangle"],
-  ["repo", "repository"],
-  ["req", "request"],
-  ["res", "response"],
-  ["resp", "response"],
-  ["ret", "result"],
-  ["src", "source"],
-  ["stderr", "standardError"],
-  ["stdin", "standardInput"],
-  ["stdout", "standardOutput"],
-  ["str", "string"],
-  ["temp", "temporary"],
-  ["tmp", "temporary"],
-  ["util", "utility"],
-  ["utils", "utilities"],
-  ["val", "value"],
-]);
+const ABBREVIATIONS: ReadonlyMap<string, string> = new Map(RULE_REGISTRY.abbreviations.words);
 
 const plural = (word: string) => (word.endsWith("y") ? `${word.slice(0, -1)}ies` : `${word}s`);
 
@@ -129,10 +60,7 @@ const allowList = (options: readonly unknown[]): ReadonlySet<string> =>
 
 export const noAbbreviations = {
   meta: {
-    type: "suggestion",
-    messages: {
-      abbreviation: "`{{name}}` contains {{abbreviations}} of {{fullWords}}",
-    },
+    ...RULE_REGISTRY.abbreviations.meta,
     schema: ruleOptionsJsonSchema(ABBREVIATION_OPTIONS),
   },
   create(context: Pick<Context, "options" | "report">) {

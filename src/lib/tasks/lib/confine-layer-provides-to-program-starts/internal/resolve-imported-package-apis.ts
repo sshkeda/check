@@ -8,95 +8,22 @@ import {
 import { SymbolFlags } from "typescript/unstable/async";
 import type { Checker, Symbol as TypeScriptSymbol } from "typescript/unstable/async";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { followedImportAliases } from "../../../shared/query-the-typescript-project.ts";
 import {
-  TASK_NAMESPACE_EXPORT,
-  TASK_PACKAGE,
-  TASK_MAKE_MEMBER,
-} from "../../../../../shared/bans-each-permission-lifts.ts";
-import {
+  resolveTypeScriptNode,
   CONCURRENT_TYPESCRIPT_REQUESTS,
-  followedImportAliases,
-  packageFileOf,
   typeScriptRequest,
-} from "../../../shared/query-the-typescript-project.ts";
+} from "../../../shared/request-typescript-facts.ts";
 
-const EFFECT_PACKAGE = "effect";
-const PLATFORM_PACKAGES = "@effect/platform-";
+const {
+  programStarts: PROGRAM_STARTS,
+  isEffectPackage,
+  packageRoot: PACKAGE_ROOT,
+} = RULE_REGISTRY.layerProvides;
 const SCOPE_PREFIX = "@";
 const SCOPED_NAME_SEGMENTS = 2;
 const NAME_SEGMENTS = 1;
-const NO_MEMBERS = [] as const;
-const PACKAGE_ROOT = "";
-export const EFFECT_MODULE = "Effect";
-export const LAYER_MODULE = "Layer";
-export const STREAM_MODULE = "Stream";
-const MANAGED_RUNTIME = "ManagedRuntime";
-const RUNTIME_MODULE = "Runtime";
-const MAKE_RUN_MAIN = "makeRunMain";
-const RUN_MAIN = "runMain";
-const RUNNERS = [
-  "runFork",
-  "runCallback",
-  "runPromise",
-  "runPromiseExit",
-  "runSync",
-  "runSyncExit",
-] as const;
-const RUNNERS_WITH_SERVICES = RUNNERS.map((runner) => `${runner}With`);
-const DIRECT_CALLS: ReadonlySet<boolean> = new Set([false]);
-const RETURNED_CALLS: ReadonlySet<boolean> = new Set([true]);
-const EVERY_CALL: ReadonlySet<boolean> = new Set([false, true]);
-
-const isEffectPackage = (packageName: string) => packageName === EFFECT_PACKAGE;
-
-const isPlatformPackage = (packageName: string) => packageName.startsWith(PLATFORM_PACKAGES);
-
-const isTaskPackage = (packageName: string) => packageName === TASK_PACKAGE;
-
-const PROGRAM_STARTS = [
-  {
-    isPackage: isEffectPackage,
-    module: EFFECT_MODULE,
-    exports: RUNNERS,
-    members: NO_MEMBERS,
-    returnedBySignature: DIRECT_CALLS,
-  },
-  {
-    isPackage: isEffectPackage,
-    module: EFFECT_MODULE,
-    exports: RUNNERS_WITH_SERVICES,
-    members: NO_MEMBERS,
-    returnedBySignature: RETURNED_CALLS,
-  },
-  {
-    isPackage: isEffectPackage,
-    module: MANAGED_RUNTIME,
-    exports: [MANAGED_RUNTIME],
-    members: RUNNERS,
-    returnedBySignature: EVERY_CALL,
-  },
-  {
-    isPackage: isEffectPackage,
-    module: RUNTIME_MODULE,
-    exports: [MAKE_RUN_MAIN],
-    members: NO_MEMBERS,
-    returnedBySignature: RETURNED_CALLS,
-  },
-  {
-    isPackage: isPlatformPackage,
-    module: undefined,
-    exports: [RUN_MAIN],
-    members: NO_MEMBERS,
-    returnedBySignature: EVERY_CALL,
-  },
-  {
-    isPackage: isTaskPackage,
-    module: PACKAGE_ROOT,
-    exports: [TASK_NAMESPACE_EXPORT],
-    members: [TASK_MAKE_MEMBER],
-    returnedBySignature: DIRECT_CALLS,
-  },
-] as const;
 
 const packageModuleOf = (specifier: string) => {
   const segments = specifier.split("/");
@@ -148,7 +75,7 @@ const publicModulesOf = (
     if (imported.module !== PACKAGE_ROOT) {
       return [imported];
     }
-    const exported = yield* typeScriptRequest("list a package's exports", () =>
+    const exported = yield* typeScriptRequest(checker, "list a package's exports", () =>
       checker.getExportsOfModule(imported.symbol),
     );
     const named = exported.filter(({ name }) => wanted === undefined || wanted.has(name));
@@ -164,7 +91,7 @@ const publicModulesOf = (
 
 const exportsOf = (checker: Checker, module: TypeScriptSymbol, names: readonly string[]) =>
   Effect.gen(function* () {
-    const exported = yield* typeScriptRequest("list a module's exports", () =>
+    const exported = yield* typeScriptRequest(checker, "list a module's exports", () =>
       checker.getExportsOfModule(module),
     );
     return definedSymbols(
@@ -177,16 +104,18 @@ const exportsOf = (checker: Checker, module: TypeScriptSymbol, names: readonly s
 
 const membersOf = (checker: Checker, symbol: TypeScriptSymbol, names: readonly string[]) =>
   Effect.gen(function* () {
-    const valueType = yield* typeScriptRequest("read an export's type", () =>
+    const valueType = yield* typeScriptRequest(checker, "read an export's type", () =>
       checker.getTypeOfSymbol(symbol),
     );
-    const declaredType = yield* typeScriptRequest("read an export's declared type", () =>
+    const declaredType = yield* typeScriptRequest(checker, "read an export's declared type", () =>
       checker.getDeclaredTypeOfSymbol(symbol),
     );
     const types = [valueType, declaredType].filter((type) => type !== undefined);
     const members = yield* Effect.forEach(types, (type) =>
       Effect.forEach(names, (name) =>
-        typeScriptRequest("read an export's member", () => checker.getPropertyOfType(type, name)),
+        typeScriptRequest(checker, "read an export's member", () =>
+          checker.getPropertyOfType(type, name),
+        ),
       ),
     );
     return definedSymbols(yield* followedImportAliases(checker, members.flat()));
@@ -202,7 +131,7 @@ export const importedPackageApis = (
     const imports = packageImportsIn(sourceFiles).filter(({ packageName }) =>
       isWantedPackage(packageName),
     );
-    const symbols = yield* typeScriptRequest("resolve imported packages", () =>
+    const symbols = yield* typeScriptRequest(checker, "resolve imported packages", () =>
       checker.getSymbolAtLocation(imports.map(({ specifier }) => specifier)),
     );
     const resolved = new Map(
@@ -247,17 +176,20 @@ export const importedPackageApis = (
                 membersOf(checker, owner, members),
               )).flat();
         for (const declaration of callees.flatMap(({ declarations }) => declarations)) {
-          const file = packageFileOf(projectDirectory, declaration.path);
-          const node = yield* typeScriptRequest("read a program start's declaration", () =>
-            declaration.resolve(),
+          const node = yield* resolveTypeScriptNode(
+            checker,
+            "read a program start's declaration",
+            declaration,
           );
-          const isDeclaredInAPackage = file !== undefined && node !== undefined;
-          if (isDeclaredInAPackage) {
-            programStartFiles.add(file);
+          if (node !== undefined) {
+            programStartFiles.add(declaration.path);
             programStarts.set(node, start.returnedBySignature);
           }
         }
       }
     }
-    return { projectDirectory, effectExports, programStarts, programStartFiles };
+    const localSourceFiles = new Set(
+      sourceFiles.map(({ sourceFile }) => sourceFile.fileName.toLowerCase()),
+    );
+    return { projectDirectory, effectExports, programStarts, programStartFiles, localSourceFiles };
   });

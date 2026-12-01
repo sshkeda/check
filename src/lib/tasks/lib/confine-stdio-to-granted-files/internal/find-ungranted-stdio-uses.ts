@@ -1,80 +1,52 @@
 import { Effect, Path, Schema } from "effect";
-import { SyntaxKind } from "typescript/unstable/ast";
-import type { ImportDeclaration, Node, SourceFile } from "typescript/unstable/ast";
+import type { Identifier, Node, SourceFile } from "typescript/unstable/ast";
 import {
   isBindingElement,
   isComputedPropertyName,
   isElementAccessExpression,
-  isExpressionWithTypeArguments,
   isIdentifier,
-  isImportDeclaration,
-  isNamedImports,
-  isNamespaceImport,
-  isNoSubstitutionTemplateLiteral,
-  isNumericLiteral,
   isObjectBindingPattern,
   isPropertyAccessExpression,
-  isStringLiteral,
-  isTypeAliasDeclaration,
-  isTypeNode,
 } from "typescript/unstable/ast/is";
 import { isStringLiteralType, isTypeParameter, isUnionType } from "typescript/unstable/async";
 import type { Checker, Type } from "typescript/unstable/async";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { ProjectModel } from "../../../shared/build-the-project-model.ts";
 import {
-  moduleSpecifiersOfGlobalObject,
-  READS_CONFIG,
-  WRITES_TO_THE_TERMINAL,
-} from "../../../../../shared/bans-each-permission-lifts.ts";
-import { loadedLintConfigIn } from "../../../shared/load-the-lint-config.ts";
-import {
-  CONCURRENT_TYPESCRIPT_REQUESTS,
   nodePosition,
   parentOf,
   requiredTypeScriptRequest,
-  typeScriptRequest,
+  resolvedSymbols,
 } from "../../../shared/query-the-typescript-project.ts";
 import type { openTypeScriptProjects } from "../../../shared/query-the-typescript-project.ts";
 import {
+  CONCURRENT_TYPESCRIPT_REQUESTS,
+  packageFileOf,
+  typeScriptRequest,
+} from "../../../shared/request-typescript-facts.ts";
+import {
+  literalKeyText,
+  permissionsUsedOutsideStdioReadsIn,
+  PERMISSION_OF_NAME,
+  PERMISSION_OF_ROOT_EXPORT_FILE,
+} from "./find-statically-used-stdio-permissions.ts";
+import {
   GrantNothingUses,
+  isTerminalStdioMember,
   StdioArgumentsReadWithoutGrant,
   StdioTerminalWriteWithoutGrant,
   STDIO_PERMISSION,
   StdioUsesRefused,
 } from "./stdio-use-errors.ts";
 
-const STDIO_TYPE_ID = "~effect/Stdio";
-
-const PERMISSION_OF_STDIO_MEMBER = new Map<string, typeof STDIO_PERMISSION.Type>([
-  ["args", READS_CONFIG],
-  ["stdout", WRITES_TO_THE_TERMINAL],
-  ["stderr", WRITES_TO_THE_TERMINAL],
-]);
-
-const PROCESS = "process";
-const PROCESS_MEMBERS_THAT_READ_CONFIG = new Set(["env", "argv"]);
-const EFFECT = "effect";
-const PERMISSION_OF_MODULE = new Map<string, typeof STDIO_PERMISSION.Type>([
-  ["effect/Config", READS_CONFIG],
-  ...moduleSpecifiersOfGlobalObject(PROCESS).map((specifier) => [specifier, READS_CONFIG] as const),
-  ["effect/Stdio", WRITES_TO_THE_TERMINAL],
-]);
-const PERMISSION_OF_NAME = new Map<string, typeof STDIO_PERMISSION.Type>([
-  ["Config", READS_CONFIG],
-  ["Stdio", WRITES_TO_THE_TERMINAL],
-]);
-const EVERY_STDIO_PERMISSION = [READS_CONFIG, WRITES_TO_THE_TERMINAL] as const;
+const PERMISSION_OF_STDIO_MEMBER = new Map<string, typeof STDIO_PERMISSION.Type>(
+  Object.values(RULE_REGISTRY.stdio.typedUses).flatMap(({ members, permission }) =>
+    members.map((member) => [member, permission] as const),
+  ),
+);
 
 const isStdioPermission = Schema.is(STDIO_PERMISSION);
-
-const literalKeyText = (key: Node) => {
-  const isNamedOrLiteralKey =
-    isIdentifier(key) ||
-    isStringLiteral(key) ||
-    isNoSubstitutionTemplateLiteral(key) ||
-    isNumericLiteral(key);
-  return isNamedOrLiteralKey ? key.text : undefined;
-};
 
 const literalRead = (receiver: Node, text: string | undefined) => {
   const namesAGrantedMember = text !== undefined && PERMISSION_OF_STDIO_MEMBER.has(text);
@@ -127,177 +99,28 @@ const possibleStdioReadsIn = (sourceFile: SourceFile) => {
   return reads;
 };
 
-const processMemberRead = (reference: Node) => {
-  const parent = parentOf(reference);
-  const isMemberRead =
-    parent !== undefined && isPropertyAccessExpression(parent) && parent.expression === reference;
-  if (isMemberRead) {
-    return parent.name.text;
-  }
-  const isElementRead =
-    parent !== undefined && isElementAccessExpression(parent) && parent.expression === reference;
-  if (!isElementRead) {
-    return;
-  }
-  const key = parent.argumentExpression;
-  return isIdentifier(key) ? undefined : literalKeyText(key);
-};
-
-const readsConfigThroughProcess = (processReference: Node) => {
-  const parent = parentOf(processReference);
-  const isGlobalMember =
-    parent !== undefined && isPropertyAccessExpression(parent) && parent.name === processReference;
-  const member = processMemberRead(isGlobalMember ? parent : processReference);
-  return member === undefined || PROCESS_MEMBERS_THAT_READ_CONFIG.has(member);
-};
-
-const namespacePermissions = (moduleName: string) => {
-  if (moduleName === EFFECT) {
-    return EVERY_STDIO_PERMISSION;
-  }
-  const permission = PERMISSION_OF_MODULE.get(moduleName);
-  return permission === undefined ? [] : [permission];
-};
-
-const importedBindings = (declaration: ImportDeclaration) => {
-  const { importClause, moduleSpecifier } = declaration;
-  const isNamedModuleImport = importClause !== undefined && isStringLiteral(moduleSpecifier);
-  if (!isNamedModuleImport) {
-    return [];
-  }
-  const moduleName = moduleSpecifier.text;
-  const isTypeOnlyClause = importClause.phaseModifier === SyntaxKind.TypeKeyword;
-  const modulePermission = PERMISSION_OF_MODULE.get(moduleName);
-  const bindings = importClause.namedBindings;
-  const isNamespace = bindings !== undefined && isNamespaceImport(bindings);
-  if (isNamespace) {
-    return namespacePermissions(moduleName).map((permission) => ({
-      local: bindings.name.text,
-      permission,
-      isTypeOnly: isTypeOnlyClause,
-    }));
-  }
-  const isNamed = bindings !== undefined && isNamedImports(bindings);
-  const named = (isNamed ? bindings.elements : []).flatMap((specifier) => {
-    const imported = literalKeyText(specifier.propertyName ?? specifier.name) ?? "";
-    const permission = moduleName === EFFECT ? PERMISSION_OF_NAME.get(imported) : modulePermission;
-    const isTypeOnly = isTypeOnlyClause || specifier.isTypeOnly;
-    return permission === undefined ? [] : [{ local: specifier.name.text, permission, isTypeOnly }];
-  });
-  const defaultName = importClause.name;
-  const hasPermittingDefault = defaultName !== undefined && modulePermission !== undefined;
-  const defaultBinding = hasPermittingDefault
-    ? [{ local: defaultName.text, permission: modulePermission, isTypeOnly: isTypeOnlyClause }]
-    : [];
-  return [...named, ...defaultBinding];
-};
-
-const sideEffectImportPermission = (declaration: ImportDeclaration) => {
-  const specifier = declaration.moduleSpecifier;
-  const isSideEffectImport = declaration.importClause === undefined && isStringLiteral(specifier);
-  return isSideEffectImport ? PERMISSION_OF_MODULE.get(specifier.text) : undefined;
-};
-
-const permissionOfReference = (
-  reference: Node,
-  permissionOfLocal: ReadonlyMap<string, typeof STDIO_PERMISSION.Type>,
-) => {
-  if (!isIdentifier(reference)) {
-    return;
-  }
-  if (reference.text !== PROCESS) {
-    return permissionOfLocal.get(reference.text);
-  }
-  return readsConfigThroughProcess(reference) ? READS_CONFIG : undefined;
-};
-
-const importDeclarationsIn = (sourceFile: SourceFile) => {
-  const declarations: ImportDeclaration[] = [];
-  const visit = (node: Node): void => {
-    if (isImportDeclaration(node)) {
-      declarations.push(node);
-      return;
-    }
-    node.forEachChild(visit);
-  };
-  sourceFile.forEachChild(visit);
-  return declarations;
-};
-
-const visitComputedKeysIn = (node: Node, visit: (expression: Node) => void): void => {
-  if (isComputedPropertyName(node)) {
-    visit(node.expression);
-    return;
-  }
-  node.forEachChild((child) => {
-    visitComputedKeysIn(child, visit);
-  });
-};
-
-const permissionsUsedOutsideStdioReadsIn = (sourceFile: SourceFile) => {
-  const used = new Set<typeof STDIO_PERMISSION.Type>();
-  const permissionOfLocal = new Map(PERMISSION_OF_NAME);
-  for (const declaration of importDeclarationsIn(sourceFile)) {
-    const sideEffectPermission = sideEffectImportPermission(declaration);
-    if (sideEffectPermission !== undefined) {
-      used.add(sideEffectPermission);
-    }
-    for (const binding of importedBindings(declaration)) {
-      if (binding.isTypeOnly) {
-        permissionOfLocal.set(binding.local, binding.permission);
-      } else {
-        used.add(binding.permission);
-      }
-    }
-  }
-  const visit = (node: Node): void => {
-    if (isImportDeclaration(node)) {
-      return;
-    }
-    if (isExpressionWithTypeArguments(node)) {
-      visit(node.expression);
-      for (const typeArgument of node.typeArguments ?? []) {
-        visitComputedKeysIn(typeArgument, visit);
-      }
-      return;
-    }
-    const isErasedType = isTypeNode(node) || isTypeAliasDeclaration(node);
-    if (isErasedType) {
-      visitComputedKeysIn(node, visit);
-      return;
-    }
-    const permission = permissionOfReference(node, permissionOfLocal);
-    if (permission !== undefined) {
-      used.add(permission);
-    }
-    node.forEachChild(visit);
-  };
-  sourceFile.forEachChild(visit);
-  return used;
-};
-
-const unionMembersOf = (type: Type) =>
+const unionMembersOf = (checker: Checker, type: Type) =>
   isUnionType(type)
-    ? typeScriptRequest("read the members of a union", () => type.getTypes())
+    ? typeScriptRequest(checker, "read the members of a union", () => type.getTypes())
     : Effect.succeed([type]);
 
 const stdioMembersNamedBy = (checker: Checker, key: Node) =>
   Effect.gen(function* () {
-    const type = yield* typeScriptRequest("read the type of a key", () =>
+    const type = yield* typeScriptRequest(checker, "read the type of a key", () =>
       checker.getTypeAtLocation(key),
     );
     if (type === undefined) {
       return [];
     }
     const constraint = isTypeParameter(type)
-      ? yield* typeScriptRequest("read the constraint of a key", () =>
+      ? yield* typeScriptRequest(checker, "read the constraint of a key", () =>
           checker.getBaseConstraintOfType(type),
         )
       : type;
     if (constraint === undefined) {
       return [];
     }
-    return (yield* unionMembersOf(constraint)).flatMap((member) => {
+    return (yield* unionMembersOf(checker, constraint)).flatMap((member) => {
       const namesAGrantedMember =
         isStringLiteralType(member) && PERMISSION_OF_STDIO_MEMBER.has(member.value);
       return namesAGrantedMember ? [member.value] : [];
@@ -306,24 +129,26 @@ const stdioMembersNamedBy = (checker: Checker, key: Node) =>
 
 const hasStdioTypeId = (checker: Checker, type: Type) =>
   Effect.gen(function* () {
-    const apparent = yield* requiredTypeScriptRequest("read an apparent type", () =>
+    const apparent = yield* requiredTypeScriptRequest(checker, "read an apparent type", () =>
       checker.getApparentType(type),
     );
-    const typeId = yield* typeScriptRequest("read the Stdio type id", () =>
-      checker.getPropertyOfType(apparent, STDIO_TYPE_ID),
+    const typeId = yield* typeScriptRequest(checker, "read the Stdio type id", () =>
+      checker.getPropertyOfType(apparent, RULE_REGISTRY.stdio.typeId),
     );
     return typeId !== undefined;
   });
 
 const isStdio = (checker: Checker, receiver: Node) =>
   Effect.gen(function* () {
-    const type = yield* requiredTypeScriptRequest("read the type a Stdio member is read on", () =>
-      checker.getTypeAtLocation(receiver),
+    const type = yield* requiredTypeScriptRequest(
+      checker,
+      "read the type a Stdio member is read on",
+      () => checker.getTypeAtLocation(receiver),
     );
-    const present = yield* requiredTypeScriptRequest("read a non-nullable type", () =>
+    const present = yield* requiredTypeScriptRequest(checker, "read a non-nullable type", () =>
       checker.getNonNullableType(type),
     );
-    const members = yield* unionMembersOf(present);
+    const members = yield* unionMembersOf(checker, present);
     const stdioMembers = yield* Effect.filter(members, (member) => hasStdioTypeId(checker, member));
     return stdioMembers.length > 0;
   });
@@ -341,12 +166,63 @@ const stdioMembersRead = (
     return (yield* isStdio(checker, read.receiver)) ? members : [];
   });
 
-const violationOf = (member: string, location: string) => {
-  const writesToTheTerminal = member === "stdout" || member === "stderr";
-  return writesToTheTerminal
+const permissionOfDeclarations = (
+  projectDirectory: string,
+  declarations: readonly { readonly path: string }[],
+) =>
+  declarations
+    .map(({ path: declared }) => {
+      const file = packageFileOf(projectDirectory, declared);
+      return file === undefined ? undefined : PERMISSION_OF_ROOT_EXPORT_FILE.get(file);
+    })
+    .find((permission) => permission !== undefined);
+
+const effectModulePermissionsOf = (
+  checker: Checker,
+  projectDirectory: string,
+  references: readonly Identifier[],
+) =>
+  Effect.gen(function* () {
+    const resolved = yield* resolvedSymbols(checker, references);
+    const permissions = yield* Effect.forEach(
+      references,
+      (reference, index) =>
+        Effect.gen(function* () {
+          const boundDeclarations = resolved[index]?.declarations ?? [];
+          const bound = permissionOfDeclarations(projectDirectory, boundDeclarations);
+          if (bound !== undefined) {
+            return bound;
+          }
+          const type = yield* typeScriptRequest(checker, "read the type of a module value", () =>
+            checker.getTypeAtLocation(reference),
+          );
+          const present =
+            type === undefined
+              ? undefined
+              : yield* typeScriptRequest(checker, "read the type without undefined or null", () =>
+                  checker.getNonNullableType(type),
+                );
+          const typeSymbol =
+            present === undefined
+              ? undefined
+              : yield* typeScriptRequest(checker, "read the symbol of a module value type", () =>
+                  present.getSymbol(),
+                );
+          const typeDeclarations = typeSymbol?.declarations ?? [];
+          const isUnresolved = boundDeclarations.length === 0 && typeDeclarations.length === 0;
+          return isUnresolved
+            ? PERMISSION_OF_NAME.get(reference.text)
+            : permissionOfDeclarations(projectDirectory, typeDeclarations);
+        }),
+      { concurrency: CONCURRENT_TYPESCRIPT_REQUESTS },
+    );
+    return new Set(permissions.filter((permission) => permission !== undefined));
+  });
+
+const violationOf = (member: string, location: string) =>
+  isTerminalStdioMember(member)
     ? new StdioTerminalWriteWithoutGrant({ location, member })
     : new StdioArgumentsReadWithoutGrant({ location });
-};
 
 export const findUngrantedStdioUses = <OpeningError, OpeningRequirement>(
   projectFile: string,
@@ -358,9 +234,13 @@ export const findUngrantedStdioUses = <OpeningError, OpeningRequirement>(
 ) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
-    const grants = yield* loadedLintConfigIn(path.dirname(projectFile));
+    const project = yield* ProjectModel;
+    const projectDirectory = path.dirname(projectFile);
+    const { grants } = yield* project.lintConfigIn(projectDirectory);
     const stdioGrants = grants.flatMap((grant) =>
-      grant.allow.filter(isStdioPermission).map((permission) => ({ path: grant.path, permission })),
+      grant.permissions
+        .filter(isStdioPermission)
+        .map((permission) => ({ path: grant.path, permission })),
     );
     const isGranted = (displayName: string, member: string) => {
       const permission = PERMISSION_OF_STDIO_MEMBER.get(member);
@@ -387,7 +267,16 @@ export const findUngrantedStdioUses = <OpeningError, OpeningRequirement>(
         checkedFiles.add(displayName);
         const isGrantedFile = stdioGrants.some((grant) => grant.path === displayName);
         if (isGrantedFile) {
-          for (const permission of permissionsUsedOutsideStdioReadsIn(sourceFile)) {
+          const { used, valueReferences } = permissionsUsedOutsideStdioReadsIn(sourceFile);
+          for (const permission of used) {
+            recordUse(displayName, permission);
+          }
+          const permissions = yield* effectModulePermissionsOf(
+            checker,
+            projectDirectory,
+            valueReferences,
+          );
+          for (const permission of permissions) {
             recordUse(displayName, permission);
           }
         }

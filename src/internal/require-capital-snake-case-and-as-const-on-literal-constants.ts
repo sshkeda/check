@@ -1,9 +1,10 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { inEnglish } from "./ban-abbreviated-words-in-declared-names.ts";
 
-const CONSTANT_CASE = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/u;
+const { CONSTANT_CASE, MUTABLE_COLLECTION_TYPES } = RULE_REGISTRY.literalConstants.patterns;
 
 const isConstAssertion = (node: ESTree.Node) =>
   node.type === "TSAsExpression" &&
@@ -72,8 +73,6 @@ const isEmptyCollection = (node: ESTree.Node) =>
   (node.type === "ObjectExpression" && node.properties.length === 0) ||
   (node.type === "ArrayExpression" && node.elements.length === 0);
 
-const MUTABLE_COLLECTION_TYPES = new Set(["Array", "Record"]);
-
 const isMutableCollectionType = (annotation: ESTree.TSType) =>
   annotation.type === "TSArrayType" ||
   annotation.type === "TSTypeLiteral" ||
@@ -82,12 +81,7 @@ const isMutableCollectionType = (annotation: ESTree.TSType) =>
     MUTABLE_COLLECTION_TYPES.has(annotation.typeName.name));
 
 export const noLooseLiteralConstants = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      constant: "const {{name}} {{violations}}",
-    },
-  },
+  meta: RULE_REGISTRY.literalConstants.meta,
   create(context) {
     return {
       VariableDeclarator(declarator) {

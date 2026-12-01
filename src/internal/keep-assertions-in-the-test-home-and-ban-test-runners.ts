@@ -1,14 +1,11 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
-import {
-  ASSERTION_MODULES,
-  BUN_TEST,
-  BUN_TEST_ASSERTIONS,
-  isTestRunnerModule,
-} from "../shared/lint-rule-messages-and-patterns.ts";
-import { TEST_HOME } from "../shared/test-home-directories.ts";
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { importsOnlyTypes, moduleExportName } from "./resolve-what-an-expression-imports.ts";
+
+const { bunModule, bunAssertions } = RULE_REGISTRY.assertions;
+const { modules: runnerModules, vitestSubpath } = RULE_REGISTRY.testRunners;
 
 const SIDE_EFFECT_IMPORT_KEYWORD = "import";
 const A_TEST_RUNNER = "a test runner";
@@ -16,7 +13,7 @@ const A_TEST_RUNNER = "a test runner";
 const imported = (node: ESTree.Node, name: string, isNamed: boolean) => ({
   node,
   name,
-  isAssertion: isNamed && BUN_TEST_ASSERTIONS.has(name),
+  isAssertion: isNamed && bunAssertions.has(name),
 });
 
 const visitValueImports = (
@@ -48,26 +45,21 @@ const visitValueImports = (
 });
 
 export const noAssertions = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      assertion: `asserts with {{assertion}} outside ${TEST_HOME}`,
-    },
-  },
+  meta: RULE_REGISTRY.assertions.meta,
   create(context) {
     return visitValueImports(context.sourceCode, (source, specifiers) => {
-      if (ASSERTION_MODULES.has(source.value)) {
+      if (RULE_REGISTRY.assertions.modules.has(source.value)) {
         context.report({ node: source, messageId: "assertion", data: { assertion: source.value } });
         return;
       }
-      if (source.value !== BUN_TEST) {
+      if (source.value !== bunModule) {
         return;
       }
       for (const specifier of specifiers.filter(({ isAssertion }) => isAssertion)) {
         context.report({
           node: specifier.node,
           messageId: "assertion",
-          data: { assertion: `${specifier.name} from ${BUN_TEST}` },
+          data: { assertion: `${specifier.name} from ${bunModule}` },
         });
       }
     });
@@ -75,12 +67,7 @@ export const noAssertions = defineRule({
 });
 
 export const noTestRunners = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      testRunner: "imports {{imported}} from {{source}}",
-    },
-  },
+  meta: RULE_REGISTRY.testRunners.meta,
   create(context) {
     const reportTestRunnerModule = (node: ESTree.Node, source: string) => {
       context.report({
@@ -90,19 +77,21 @@ export const noTestRunners = defineRule({
       });
     };
     const valueImports = visitValueImports(context.sourceCode, (source, specifiers) => {
-      if (isTestRunnerModule(source.value)) {
+      const isTestRunnerModule =
+        runnerModules.has(source.value) || source.value.startsWith(vitestSubpath);
+      if (isTestRunnerModule) {
         reportTestRunnerModule(source, source.value);
         return;
       }
       const runnerNames = specifiers
         .filter(({ isAssertion }) => !isAssertion)
         .map(({ name }) => name);
-      const importsTestRunnerFromBunTest = source.value === BUN_TEST && runnerNames.length > 0;
+      const importsTestRunnerFromBunTest = source.value === bunModule && runnerNames.length > 0;
       if (importsTestRunnerFromBunTest) {
         context.report({
           node: source,
           messageId: "testRunner",
-          data: { imported: runnerNames.join(", "), source: BUN_TEST },
+          data: { imported: runnerNames.join(", "), source: bunModule },
         });
       }
     });
@@ -110,11 +99,11 @@ export const noTestRunners = defineRule({
       ImportDeclaration(declaration) {
         valueImports.ImportDeclaration(declaration);
         const loadsBunTestForSideEffects =
-          declaration.source.value === BUN_TEST &&
+          declaration.source.value === bunModule &&
           context.sourceCode.getTokenBefore(declaration.source)?.value ===
             SIDE_EFFECT_IMPORT_KEYWORD;
         if (loadsBunTestForSideEffects) {
-          reportTestRunnerModule(declaration.source, BUN_TEST);
+          reportTestRunnerModule(declaration.source, bunModule);
         }
       },
     };

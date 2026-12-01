@@ -1,6 +1,7 @@
 import type { Context, CreateRule, ESTree, SourceCode } from "@oxlint/plugins";
 import { Schema } from "effect";
 
+import { CLOCK_SLEEP_ALLOWED, RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { moduleSpecifiersOfGlobalObject } from "../shared/bans-each-permission-lifts.ts";
 import { decodeRuleOptions, ruleOptionsJsonSchema } from "./describe-and-decode-rule-options.ts";
 import {
@@ -13,15 +14,6 @@ import {
   resolvedVariable,
 } from "./resolve-what-an-expression-imports.ts";
 
-export const CLOCK_PROPERTIES = [
-  { object: "process", property: "hrtime" },
-  { object: "process", property: "uptime" },
-  { object: "Bun", property: "nanoseconds" },
-  { object: "AbortSignal", property: "timeout" },
-  { object: "Bun", property: "sleepSync" },
-  { object: "Temporal", property: "Now" },
-] as const;
-
 const CLOCK_READS = new Set([
   "DateTime.nowUnsafe",
   "DateTime.isFutureUnsafe",
@@ -30,11 +22,10 @@ const CLOCK_READS = new Set([
 const CRON_STEPS = new Set(["Cron.next", "Cron.prev", "Cron.sequence"]);
 const ARGUMENTS_OF_A_CRON_STEP_FROM_A_TIME = 2;
 const DATE_FORMATS = new Set(["format", "formatToParts"]);
-export const DATE_TIME_FORMAT = "DateTimeFormat";
-export const TIMED_WAITS = new Set(["wait", "waitAsync"]);
+const { dateTimeFormat, timedWaits } = RULE_REGISTRY.clock;
 const ARGUMENTS_OF_A_TIMED_WAIT = 4;
 const UNTIMED_WAIT_TIMEOUTS = ["undefined", "Infinity"] as const;
-const EFFECT_TIMEOUTS = new Set(["timeout", "timeoutOption", "timeoutOrElse"]);
+const EFFECT_TIMEOUTS = RULE_REGISTRY.schedules.deadlineOperations;
 const PIPE = "pipe";
 const OPERATIONS_THAT_KEEP_WAITING = new Set(["onInterrupt", "ensuring", "onExit", "asVoid", "as"]);
 
@@ -43,7 +34,7 @@ const isDateTimeFormatConstruction = (node: ESTree.Node, sourceCode: SourceCode)
   return (
     isConstruction &&
     node.callee.type === "MemberExpression" &&
-    memberName(node.callee) === DATE_TIME_FORMAT &&
+    memberName(node.callee) === dateTimeFormat &&
     isGlobalReference(node.callee.object, sourceCode, "Intl")
   );
 };
@@ -62,7 +53,7 @@ const isDateTimeFormatter = (node: ESTree.Node, sourceCode: SourceCode) => {
 const CLOCK_SERVICE = "Clock.Clock";
 const CLOCK_CALLBACK_OPERATIONS = new Set(["Effect.clockWith", "Clock.clockWith"]);
 const CLOCK_SLEEP = "sleep";
-const CLOCK_SERVICE_SLEEPS = ["banned", "allowed"] as const;
+const CLOCK_SERVICE_SLEEPS = ["banned", CLOCK_SLEEP_ALLOWED] as const;
 
 const CLOCK_OPTIONS = Schema.Struct({
   clockServiceSleeps: Schema.optionalKey(Schema.Literals(CLOCK_SERVICE_SLEEPS)),
@@ -120,16 +111,7 @@ const isPipeFunction = (node: ESTree.Node, sourceCode: SourceCode) => {
 
 export const noClockReadsAndSleeps = {
   meta: {
-    type: "problem",
-    messages: {
-      dateCall: "calling the Date constructor is banned",
-      currentDate: "new Date() reads the current time",
-      clockRead: "{{usage}} reads the current time outside Effect Clock",
-      restrictedProperty: "{{usage}} is banned",
-      formatsNow: "{{method}}() of Intl.DateTimeFormat without a date formats the current time",
-      timedWait: "Atomics.{{method}} with a timeout sleeps",
-      neverTimeout: "{{usage}} on Effect.never sleeps",
-    },
+    ...RULE_REGISTRY.clock.meta,
     schema: ruleOptionsJsonSchema(CLOCK_OPTIONS),
   },
   create(context: Pick<Context, "options" | "report" | "sourceCode">) {
@@ -196,7 +178,7 @@ export const noClockReadsAndSleeps = {
       name: string | undefined,
     ) => {
       const imported = importedExpression(receiver, sourceCode);
-      const restricted = CLOCK_PROPERTIES.find(({ object, property }) => {
+      const restricted = RULE_REGISTRY.clock.properties.find(({ object, property }) => {
         const isImportedObject =
           imported?.members.length === 0 &&
           moduleSpecifiersOfGlobalObject(object).includes(imported.module);
@@ -290,7 +272,7 @@ export const noClockReadsAndSleeps = {
           waitTimeout !== undefined &&
           UNTIMED_WAIT_TIMEOUTS.some((name) => isGlobalReference(waitTimeout, sourceCode, name));
         const waitsWithATimeout =
-          TIMED_WAITS.has(method) &&
+          timedWaits.has(method) &&
           node.arguments.length >= ARGUMENTS_OF_A_TIMED_WAIT &&
           !isUntimedWait &&
           isGlobalReference(node.callee.object, sourceCode, "Atomics");

@@ -1,21 +1,15 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Effect, FileSystem, Path, Predicate, Array as Arrays, flow } from "effect";
+import { Effect, FileSystem, Path } from "effect";
 
-import { findImportBoundaryViolations } from "../../src/lib/tasks/lib/check-import-boundaries/internal/find-import-boundary-violations.ts";
-import { encodeJson } from "../../src/lib/tasks/shared/encode-compact-json.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { ProjectQueryCachesLive } from "../../src/lib/tasks/shared/provide-project-query-caches.ts";
-import { formattedError, printableError } from "../../src/shared/format-reported-failures.ts";
+import { checkOutput, STRICT_COMPILER_OPTIONS } from "../shared/check-output.ts";
 import { makeProject as makeProjectWith } from "../shared/checked-project.ts";
 
-const makeProject = makeProjectWith.bind(undefined, REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT);
-
-const taggedViolations = Arrays.map(flow(printableError, formattedError));
+const makeProject = makeProjectWith.bind(undefined, STRICT_COMPILER_OPTIONS);
 
 const BOUNDARIES = `lintConfig({
-  src: { cannotImport: ["src/generated"] },
+  src: { cannotImport: ["src/generated", "scripts/shared"] },
   "src/worker-thread": { cannotImport: ["src/main-thread", "src/generated/b.ts"] },
   "src/main-thread": { cannotImport: ["src/worker-thread", "src/shared/secret.ts"] },
 })`;
@@ -69,6 +63,8 @@ const SOURCES = {
 
 const PROJECT_FIELDS = {
   compilerOptions: {
+    ...STRICT_COMPILER_OPTIONS,
+    target: "ES2024",
     strict: true,
     module: "Preserve",
     moduleResolution: "Bundler",
@@ -81,138 +77,167 @@ const PROJECT_FIELDS = {
   },
 } as const;
 
-const isBoundaryViolation = (violation: { readonly _tag: string }) =>
-  !Predicate.isTagged(violation, "ModuleInternalsImported") &&
-  !Predicate.isTagged(violation, "PlainDirectoryImported");
-
-const crossed = (location: string, imported: string, owner: string, target: string) =>
-  `${location}: error CannotImportCrossed: imports ${imported}, and ${owner} cannot import ${target}`;
-
 export const importsAcrossBoundariesAreRefused = Task.make({
-  name: "static, type, re-exported, literal dynamic, aliased, directory-index, symlinked, JSON and side-effect script imports across a boundary are refused, unresolvable relative imports are reported, and overlapping bans add up",
+  name: "static, type, re-exported, literal dynamic, aliased, directory-index, symlinked, JSON and side-effect script imports across a boundary are refused, unresolvable relative imports are reported, overlapping grants add up, and the built-in src-to-scripts ban is reported once",
   run: Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const { directory, tsconfigFile } = yield* makeProject(SOURCES, BOUNDARIES, PROJECT_FIELDS);
-    yield* fileSystem.symlink(
-      path.join(directory, "src/main-thread/linked"),
-      path.join(directory, "src/worker-thread/link"),
-    );
-    const violations = yield* findImportBoundaryViolations(tsconfigFile).pipe(
-      Effect.as(new Array<string>()),
-      Effect.catchTag("ImportBoundariesCrossed", (failure) =>
-        Effect.succeed(taggedViolations(failure.violations.filter(isBoundaryViolation))),
-      ),
-    );
-    const worker = (file: string, imported: string) =>
-      crossed(file, imported, "src/worker-thread", "src/main-thread");
-    expect(violations.toSorted()).toEqual(
-      [
-        crossed(
-          "src/main-thread/generated-reader.ts:1",
-          "src/generated/b.ts",
-          "src",
-          "src/generated",
-        ),
-        crossed(
-          "src/main-thread/secret-reader.ts:1",
-          "src/shared/secret.ts",
-          "src/main-thread",
-          "src/shared/secret.ts",
-        ),
-        worker("src/worker-thread/alias.ts:1", "src/main-thread/y.ts"),
-        worker("src/worker-thread/dynamic.ts:2", "src/main-thread/own.ts"),
-        worker("src/worker-thread/dynamic.ts:1", "src/main-thread/y.ts"),
-        worker("src/worker-thread/directory-index.ts:1", "src/main-thread/index.ts"),
-        worker("src/worker-thread/named-re-export.ts:1", "src/main-thread/y.ts"),
-        worker("src/worker-thread/star-re-export.ts:1", "src/main-thread/own.ts"),
-        worker("src/worker-thread/static.ts:1", "src/main-thread/y.ts"),
-        crossed("src/worker-thread/tool-user.ts:1", "scripts/tool.ts", "src", "scripts"),
-        crossed(
-          "src/worker-thread/generated-reader.ts:1",
-          "src/generated/b.ts",
-          "src",
-          "src/generated",
-        ),
-        crossed(
-          "src/worker-thread/generated-reader.ts:1",
-          "src/generated/b.ts",
-          "src/worker-thread",
-          "src/generated/b.ts",
-        ),
-        worker("src/worker-thread/type-position.ts:1", "src/main-thread/y.ts"),
-        worker("src/worker-thread/through-link.ts:1", "src/main-thread/linked/leaf.ts"),
-        worker("src/worker-thread/json-user.ts:1", "src/main-thread/settings.json"),
-        worker("src/worker-thread/side-effect-user.ts:1", "src/main-thread/side-effect.ts"),
-        "src/worker-thread/missing.ts:1: error ImportResolvesToNoFile: imports ./missing-file.ts, which resolves to no file",
-        worker("src/worker-thread/typed.ts:1", "src/main-thread/y.ts"),
-      ].toSorted(),
-    );
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const crossingTheBuiltInBanIsReportedOnce = Task.make({
-  name: "a src/ file importing a file deep inside scripts/ is reported once, as the built-in CannotImportCrossed, not also as PlainDirectoryImported or for a src/ grant's cannotImport within scripts/",
-  run: Effect.gen(function* () {
-    const { tsconfigFile } = yield* makeProject(
+    const project = yield* makeProject(
       {
+        ...SOURCES,
         "src/reader.ts":
           'import { HELPER } from "../scripts/shared/helper.ts";\nexport const READER = HELPER;\n',
         "scripts/shared/helper.ts": "export const HELPER = 1;\n",
       },
-      'lintConfig({ src: { cannotImport: ["scripts/shared"] } })',
+      BOUNDARIES,
       PROJECT_FIELDS,
     );
-    const violations = yield* findImportBoundaryViolations(tsconfigFile).pipe(
-      Effect.as(new Array<string>()),
-      Effect.catchTag("ImportBoundariesCrossed", (failure) =>
-        Effect.succeed(taggedViolations(failure.violations)),
-      ),
+    const { directory } = project;
+    yield* fileSystem.symlink(
+      path.join(directory, "src/main-thread/linked"),
+      path.join(directory, "src/worker-thread/link"),
     );
-    expect(violations).toEqual([
-      crossed("src/reader.ts:1", "scripts/shared/helper.ts", "src", "scripts"),
-    ]);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+    const output = yield* checkOutput({ ...project, selectors: ["checker-queries"] });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "checker-queries": "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] src/main-thread/generated-reader.ts:1: import-boundaries CannotImportCrossed: imports src/generated/b.ts, and src cannot import src/generated",
+        "error: [checker-queries] src/main-thread/secret-reader.ts:1: import-boundaries CannotImportCrossed: imports src/shared/secret.ts, and src/main-thread cannot import src/shared/secret.ts",
+        "error: [checker-queries] src/reader.ts:1: import-boundaries CannotImportCrossed: imports scripts/shared/helper.ts, and src cannot import scripts",
+        "error: [checker-queries] src/worker-thread/alias.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/y.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/alias.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/directory-index.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/index.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/y.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:2: import-boundaries CannotImportCrossed: imports src/main-thread/own.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:2: import-boundaries ModuleInternalsImported: imports src/main-thread/own.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/generated-reader.ts:1: import-boundaries CannotImportCrossed: imports src/generated/b.ts, and src cannot import src/generated",
+        "error: [checker-queries] src/worker-thread/generated-reader.ts:1: import-boundaries CannotImportCrossed: imports src/generated/b.ts, and src/worker-thread cannot import src/generated/b.ts",
+        "error: [checker-queries] src/worker-thread/json-user.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/settings.json, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/json-user.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/settings.json, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/named-re-export.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/y.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/named-re-export.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/side-effect-user.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/side-effect.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/side-effect-user.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/side-effect.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/star-re-export.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/own.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/star-re-export.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/own.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/static.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/y.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/static.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/through-link.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/linked/leaf.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/through-link.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/linked/leaf.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/tool-user.ts:1: import-boundaries CannotImportCrossed: imports scripts/tool.ts, and src cannot import scripts",
+        "error: [checker-queries] src/worker-thread/type-position.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/y.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/type-position.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/typed.ts:1: import-boundaries CannotImportCrossed: imports src/main-thread/y.ts, and src/worker-thread cannot import src/main-thread",
+        "error: [checker-queries] src/worker-thread/typed.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/missing.ts:1: import-boundaries ImportResolvesToNoFile: imports ./missing-file.ts, which resolves to no file",
+        "error: [checker-queries] scripts/shared/helper.ts:1: export-placement UnusedExport: export HELPER is used only by unreached code, such as src/reader.ts",
+        "error: [checker-queries] src/generated/a.ts:2: export-placement UnusedExport: export A is used by nothing",
+        "error: [checker-queries] src/generated/b.ts:1: export-placement UnusedExport: export B is used only by unreached code, such as src/generated/a.ts",
+        "error: [checker-queries] src/main-thread/generated-reader.ts:2: export-placement UnusedExport: export READ is used by nothing",
+        "error: [checker-queries] src/main-thread/index.ts:1: export-placement UnusedExport: export INDEXED is used only by unreached code, such as src/worker-thread/directory-index.ts",
+        "error: [checker-queries] src/main-thread/linked/leaf.ts:1: export-placement UnusedExport: export LEAF is used only by unreached code, such as src/worker-thread/through-link.ts",
+        "error: [checker-queries] src/main-thread/own.ts:2: export-placement UnusedExport: export OWN is used only by unreached code, such as src/worker-thread/dynamic.ts",
+        "error: [checker-queries] src/main-thread/secret-reader.ts:2: export-placement UnusedExport: export READ is used by nothing",
+        "error: [checker-queries] src/main-thread/y.ts:2: export-placement UnusedExport: export Y is used only by unreached code, such as src/main-thread/own.ts",
+        "error: [checker-queries] src/reader.ts:2: export-placement UnusedExport: export READER is used by nothing",
+        "error: [checker-queries] src/shared/secret.ts:1: export-placement UnusedExport: export SECRET is used only by unreached code, such as src/main-thread/secret-reader.ts",
+        "error: [checker-queries] src/shared/z.ts:1: export-placement UnusedExport: export Z is used only by unreached code, such as src/main-thread/y.ts",
+        "error: [checker-queries] src/worker-thread/alias.ts:2: export-placement UnusedExport: export ALIASED is used by nothing",
+        "error: [checker-queries] src/worker-thread/directory-index.ts:2: export-placement UnusedExport: export FROM_INDEX is used by nothing",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:1: export-placement UnusedExport: export literal is used by nothing",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:2: export-placement UnusedExport: export template is used by nothing",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:3: export-placement UnusedExport: export computed is used by nothing",
+        "error: [checker-queries] src/worker-thread/generated-reader.ts:2: export-placement UnusedExport: export READ is used by nothing",
+        "error: [checker-queries] src/worker-thread/json-user.ts:2: export-placement UnusedExport: export MODE is used by nothing",
+        "error: [checker-queries] src/worker-thread/missing.ts:1: export-placement UnusedExport: export MISSING is used by nothing",
+        "error: [checker-queries] src/worker-thread/named-re-export.ts:1: export-placement UnusedExport: export Y is used by nothing",
+        "error: [checker-queries] src/worker-thread/shared-user.ts:2: export-placement UnusedExport: export SHARED is used by nothing",
+        "error: [checker-queries] src/worker-thread/static.ts:2: export-placement UnusedExport: export X is used by nothing",
+        "error: [checker-queries] src/worker-thread/through-link.ts:2: export-placement UnusedExport: export LINKED is used by nothing",
+        "error: [checker-queries] src/worker-thread/tool-user.ts:2: export-placement UnusedExport: export USED is used by nothing",
+        "error: [checker-queries] src/worker-thread/type-position.ts:1: export-placement UnusedExport: export Positioned is used by nothing",
+        "error: [checker-queries] src/worker-thread/typed.ts:2: export-placement UnusedExport: export Typed is used by nothing",
+      ],
+    });
+  }).pipe(Effect.scoped),
 });
 
 export const projectsWithoutBoundariesPass = Task.make({
   name: "apart from the built-in module and internal-directory rules and the built-in ban on src/ importing scripts/, a config without cannotImport reports only unresolvable relative imports, and imports that stay inside their own banned directory pass",
   run: Effect.gen(function* () {
-    const { tsconfigFile } = yield* makeProject(SOURCES, "lintConfig({})", PROJECT_FIELDS);
-    const violations = yield* findImportBoundaryViolations(tsconfigFile).pipe(
-      Effect.as(new Array<string>()),
-      Effect.catchTag("ImportBoundariesCrossed", (failure) =>
-        Effect.succeed(taggedViolations(failure.violations.filter(isBoundaryViolation))),
-      ),
-    );
-    expect(violations.toSorted()).toEqual([
-      ...[["src/worker-thread/missing.ts:1", "./missing-file.ts"]].map(
-        ([location, specifier]) =>
-          `${location}: error ImportResolvesToNoFile: imports ${specifier}, which resolves to no file`,
-      ),
-      crossed("src/worker-thread/tool-user.ts:1", "scripts/tool.ts", "src", "scripts"),
-    ]);
-    const insideTarget = yield* makeProject(
-      {
-        "src/generated/a.ts": 'import { B } from "./b.ts";\nexport const A = B;\n',
-        "src/generated/b.ts": "export const B = 1;\n",
+    const project = yield* makeProject(SOURCES, "lintConfig({})", PROJECT_FIELDS);
+    const output = yield* checkOutput({ ...project, selectors: ["checker-queries"] });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "checker-queries": "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
       },
-      'lintConfig({ src: { cannotImport: ["src/generated"] } })',
-    );
-    yield* findImportBoundaryViolations(insideTarget.tsconfigFile);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+      diagnostics: [
+        "error: [checker-queries] src/worker-thread/alias.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:2: import-boundaries ModuleInternalsImported: imports src/main-thread/own.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/json-user.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/settings.json, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/named-re-export.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/side-effect-user.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/side-effect.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/star-re-export.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/own.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/static.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/tool-user.ts:1: import-boundaries CannotImportCrossed: imports scripts/tool.ts, and src cannot import scripts",
+        "error: [checker-queries] src/worker-thread/type-position.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/typed.ts:1: import-boundaries ModuleInternalsImported: imports src/main-thread/y.ts, inside module src/main-thread/, from outside it",
+        "error: [checker-queries] src/worker-thread/missing.ts:1: import-boundaries ImportResolvesToNoFile: imports ./missing-file.ts, which resolves to no file",
+        "error: [checker-queries] src/generated/a.ts:2: export-placement UnusedExport: export A is used by nothing",
+        "error: [checker-queries] src/generated/b.ts:1: export-placement UnusedExport: export B is used only by unreached code, such as src/generated/a.ts",
+        "error: [checker-queries] src/main-thread/generated-reader.ts:2: export-placement UnusedExport: export READ is used by nothing",
+        "error: [checker-queries] src/main-thread/index.ts:1: export-placement UnusedExport: export INDEXED is used only by unreached code, such as src/worker-thread/directory-index.ts",
+        "error: [checker-queries] src/main-thread/linked/leaf.ts:1: export-placement UnusedExport: export LEAF is used by nothing",
+        "error: [checker-queries] src/main-thread/own.ts:2: export-placement UnusedExport: export OWN is used only by unreached code, such as src/worker-thread/dynamic.ts",
+        "error: [checker-queries] src/main-thread/secret-reader.ts:2: export-placement UnusedExport: export READ is used by nothing",
+        "error: [checker-queries] src/main-thread/y.ts:2: export-placement UnusedExport: export Y is used only by unreached code, such as src/main-thread/own.ts",
+        "error: [checker-queries] src/shared/secret.ts:1: export-placement UnusedExport: export SECRET is used only by unreached code, such as src/main-thread/secret-reader.ts",
+        "error: [checker-queries] src/shared/z.ts:1: export-placement UnusedExport: export Z is used only by unreached code, such as src/main-thread/y.ts",
+        "error: [checker-queries] src/worker-thread/alias.ts:2: export-placement UnusedExport: export ALIASED is used by nothing",
+        "error: [checker-queries] src/worker-thread/directory-index.ts:2: export-placement UnusedExport: export FROM_INDEX is used by nothing",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:1: export-placement UnusedExport: export literal is used by nothing",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:2: export-placement UnusedExport: export template is used by nothing",
+        "error: [checker-queries] src/worker-thread/dynamic.ts:3: export-placement UnusedExport: export computed is used by nothing",
+        "error: [checker-queries] src/worker-thread/generated-reader.ts:2: export-placement UnusedExport: export READ is used by nothing",
+        "error: [checker-queries] src/worker-thread/json-user.ts:2: export-placement UnusedExport: export MODE is used by nothing",
+        "error: [checker-queries] src/worker-thread/missing.ts:1: export-placement UnusedExport: export MISSING is used by nothing",
+        "error: [checker-queries] src/worker-thread/named-re-export.ts:1: export-placement UnusedExport: export Y is used by nothing",
+        "error: [checker-queries] src/worker-thread/shared-user.ts:2: export-placement UnusedExport: export SHARED is used by nothing",
+        "error: [checker-queries] src/worker-thread/static.ts:2: export-placement UnusedExport: export X is used by nothing",
+        "error: [checker-queries] src/worker-thread/through-link.ts:2: export-placement UnusedExport: export LINKED is used by nothing",
+        "error: [checker-queries] src/worker-thread/tool-user.ts:2: export-placement UnusedExport: export USED is used by nothing",
+        "error: [checker-queries] src/worker-thread/type-position.ts:1: export-placement UnusedExport: export Positioned is used by nothing",
+        "error: [checker-queries] src/worker-thread/typed.ts:2: export-placement UnusedExport: export Typed is used by nothing",
+      ],
+    });
+  }).pipe(Effect.scoped),
 });
 
 export const sourceImportsOfDevOnlyPackagesAreRefused = Task.make({
-  name: "a src/ file importing a package that package.json lists only in devDependencies is refused, while peer, optional and runtime dependencies and imports from scripts/ pass",
+  name: "a src/ file importing a package that package.json lists only in devDependencies is refused, while peer, optional and runtime dependencies and imports from scripts/ pass; npm aliases use their manifest keys",
   run: Effect.gen(function* () {
-    const { tsconfigFile } = yield* makeProject({
-      "package.json": yield* encodeJson({
+    const project = yield* makeProject({
+      "package.json": {
         name: "checked",
         type: "module",
-        dependencies: { "oxc-parser": "0.153.0" },
+        dependencies: { "oxc-parser": "0.153.0", "runtime-alias": "npm:actual-lib@1.0.0" },
         devDependencies: {
           "@sshkeda/task": "0.26.0",
+          "@tools/dev-alias": "npm:actual-lib@1.0.0",
+          "actual-lib": "1.0.0",
+          "isolated-dev": "npm:only-lib@1.0.0",
           "@types/bun": "1.4.3",
           effect: "4.0.5",
           typescript: "7.0.2",
@@ -220,7 +245,7 @@ export const sourceImportsOfDevOnlyPackagesAreRefused = Task.make({
         peerDependencies: { effect: "^4.0.5" },
         optionalDependencies: { typescript: "7.0.2" },
         imports: { "#task": "@sshkeda/task" },
-      }),
+      },
       "src/runner.ts": 'import { Task } from "@sshkeda/task";\nexport const RUN = Task.exec;\n',
       "src/errors.ts": 'export type Reported = typeof import("@sshkeda/task/errors");\n',
       "src/lazy.ts": 'export const load = () => import("@sshkeda/task");\n',
@@ -233,67 +258,6 @@ export const sourceImportsOfDevOnlyPackagesAreRefused = Task.make({
       "src/bun.ts": 'import { file } from "bun";\nexport const FILE = file;\n',
       "scripts/tool.ts": 'import { Task } from "@sshkeda/task";\nexport const TOOL = Task.exec;\n',
       "tests/runs.ts": 'import { Task } from "@sshkeda/task";\nexport const RUNS = Task.make;\n',
-    });
-    const violations = yield* findImportBoundaryViolations(tsconfigFile).pipe(
-      Effect.as(new Array<string>()),
-      Effect.catchTag("ImportBoundariesCrossed", (failure) =>
-        Effect.succeed(taggedViolations(failure.violations)),
-      ),
-    );
-    expect(violations.toSorted()).toEqual(
-      [
-        ["src/aliased.ts:1", "#task"],
-        ["src/errors.ts:1", "@sshkeda/task/errors"],
-        ["src/lazy.ts:1", "@sshkeda/task"],
-        ["src/resolved.ts:1", "@sshkeda/task"],
-        ["src/runner.ts:1", "@sshkeda/task"],
-      ].map(
-        ([location, specifier]) =>
-          `${location}: error DevDependencyImported: imports ${specifier}, but package.json lists @sshkeda/task only in devDependencies, and src cannot import a dev dependency`,
-      ),
-    );
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const localModulesNamedLikeDevOnlyPackagesPass = Task.make({
-  name: "a src/ file importing a name that package.json lists only in devDependencies passes when tsconfig paths resolve that name to a file in the package",
-  run: Effect.gen(function* () {
-    const { tsconfigFile } = yield* makeProject(
-      {
-        "package.json": yield* encodeJson({
-          name: "checked",
-          type: "module",
-          devDependencies: { "@sshkeda/task": "0.26.0" },
-        }),
-        "src/task.ts": "export const task = 1;\n",
-        "src/runner.ts": 'import { Task } from "@sshkeda/task";\nexport const RUN = Task.make;\n',
-      },
-      "lintConfig({})",
-      {
-        compilerOptions: {
-          ...PROJECT_FIELDS.compilerOptions,
-          paths: { "@sshkeda/task": ["./src/task.ts"] },
-        },
-      },
-    );
-    yield* findImportBoundaryViolations(tsconfigFile);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const dependencyAliasesUseTheirManifestKeys = Task.make({
-  name: "development and runtime npm aliases use their dependency keys instead of the installed package name",
-  run: Effect.gen(function* () {
-    const { tsconfigFile } = yield* makeProject({
-      "package.json": yield* encodeJson({
-        name: "checked",
-        type: "module",
-        dependencies: { "runtime-alias": "npm:actual-lib@1.0.0" },
-        devDependencies: {
-          "@tools/dev-alias": "npm:actual-lib@1.0.0",
-          "actual-lib": "1.0.0",
-          "isolated-dev": "npm:only-lib@1.0.0",
-        },
-      }),
       ...Object.fromEntries(
         [
           ["runtime-alias", "actual-lib"],
@@ -307,71 +271,92 @@ export const dependencyAliasesUseTheirManifestKeys = Task.make({
           [`node_modules/${name}/index.ts`, "export const VALUE = 1;\n"],
         ]),
       ),
-      "src/runtime.ts": 'import { VALUE } from "runtime-alias";\nexport const RUNTIME = VALUE;\n',
+      "src/runtime-alias.ts":
+        'import { VALUE } from "runtime-alias";\nexport const RUNTIME = VALUE;\n',
       "src/isolated.ts": 'import { VALUE } from "isolated-dev";\nexport const ISOLATED = VALUE;\n',
       "src/development.ts":
         'import { VALUE } from "@tools/dev-alias";\nexport const DEVELOPMENT = VALUE;\n',
       "src/subpath.ts":
         'import { VALUE } from "@tools/dev-alias/extra";\nexport const SUBPATH = VALUE;\n',
-      "scripts/tool.ts": 'import { VALUE } from "@tools/dev-alias";\nexport const TOOL = VALUE;\n',
+      "scripts/alias-tool.ts":
+        'import { VALUE } from "@tools/dev-alias";\nexport const TOOL = VALUE;\n',
     });
-    const violations = yield* findImportBoundaryViolations(tsconfigFile).pipe(
-      Effect.as(new Array<string>()),
-      Effect.catchTag("ImportBoundariesCrossed", (failure) =>
-        Effect.succeed(taggedViolations(failure.violations)),
-      ),
-    );
-    expect(violations.toSorted()).toEqual(
-      [
-        ["src/development.ts:1", "@tools/dev-alias", "@tools/dev-alias"],
-        ["src/isolated.ts:1", "isolated-dev", "isolated-dev"],
-        ["src/subpath.ts:1", "@tools/dev-alias/extra", "@tools/dev-alias"],
-      ].map(
-        ([location, specifier, dependency]) =>
-          `${location}: error DevDependencyImported: imports ${specifier}, but package.json lists ${dependency} only in devDependencies, and src cannot import a dev dependency`,
-      ),
-    );
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+    const output = yield* checkOutput({ ...project, selectors: ["checker-queries"] });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "checker-queries": "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] src/aliased.ts:1: import-boundaries DevDependencyImported: imports #task, but package.json lists @sshkeda/task only in devDependencies, and src cannot import a dev dependency",
+        "error: [checker-queries] src/development.ts:1: import-boundaries DevDependencyImported: imports @tools/dev-alias, but package.json lists @tools/dev-alias only in devDependencies, and src cannot import a dev dependency",
+        "error: [checker-queries] src/errors.ts:1: import-boundaries DevDependencyImported: imports @sshkeda/task/errors, but package.json lists @sshkeda/task only in devDependencies, and src cannot import a dev dependency",
+        "error: [checker-queries] src/isolated.ts:1: import-boundaries DevDependencyImported: imports isolated-dev, but package.json lists isolated-dev only in devDependencies, and src cannot import a dev dependency",
+        "error: [checker-queries] src/lazy.ts:1: import-boundaries DevDependencyImported: imports @sshkeda/task, but package.json lists @sshkeda/task only in devDependencies, and src cannot import a dev dependency",
+        "error: [checker-queries] src/resolved.ts:1: import-boundaries DevDependencyImported: imports @sshkeda/task, but package.json lists @sshkeda/task only in devDependencies, and src cannot import a dev dependency",
+        "error: [checker-queries] src/runner.ts:1: import-boundaries DevDependencyImported: imports @sshkeda/task, but package.json lists @sshkeda/task only in devDependencies, and src cannot import a dev dependency",
+        "error: [checker-queries] src/subpath.ts:1: import-boundaries DevDependencyImported: imports @tools/dev-alias/extra, but package.json lists @tools/dev-alias only in devDependencies, and src cannot import a dev dependency",
+        "error: [checker-queries] tests/runs.ts: export-placement TestNotRun: is a test that no file directly in scripts/ reaches through its imports",
+        "error: [checker-queries] src/aliased.ts:2: export-placement UnusedExport: export ALIASED is used by nothing",
+        "error: [checker-queries] src/bun.ts:2: export-placement UnusedExport: export FILE is used by nothing",
+        "error: [checker-queries] src/development.ts:2: export-placement UnusedExport: export DEVELOPMENT is used by nothing",
+        "error: [checker-queries] src/errors.ts:1: export-placement UnusedExport: export Reported is used by nothing",
+        "error: [checker-queries] src/isolated.ts:2: export-placement UnusedExport: export ISOLATED is used by nothing",
+        "error: [checker-queries] src/lazy.ts:1: export-placement UnusedExport: export load is used by nothing",
+        "error: [checker-queries] src/optional.ts:2: export-placement UnusedExport: export OPTIONAL is used by nothing",
+        "error: [checker-queries] src/peer.ts:2: export-placement UnusedExport: export PEER is used by nothing",
+        "error: [checker-queries] src/resolved.ts:1: export-placement UnusedExport: export RESOLVED is used by nothing",
+        "error: [checker-queries] src/runner.ts:2: export-placement UnusedExport: export RUN is used by nothing",
+        "error: [checker-queries] src/runtime-alias.ts:2: export-placement UnusedExport: export RUNTIME is used by nothing",
+        "error: [checker-queries] src/runtime.ts:2: export-placement UnusedExport: export PARSE is used by nothing",
+        "error: [checker-queries] src/subpath.ts:2: export-placement UnusedExport: export SUBPATH is used by nothing",
+      ],
+    });
+  }).pipe(Effect.scoped),
 });
 
-export const sourceFilesAreCheckedTogether = Task.make({
-  name: "the import-boundary check reads its source files at the same time instead of one after another, and finds the real path of a file many files import once",
+export const localModulesNamedLikeDevOnlyPackagesPass = Task.make({
+  name: "a src/ file importing a name that package.json lists only in devDependencies passes when tsconfig paths resolve that name to a file in the package, and imports within a banned directory pass",
   run: Effect.gen(function* () {
-    const importers = ["src/first.ts", "src/second.ts", "src/third.ts"];
-    const { directory, tsconfigFile } = yield* makeProject({
-      ...Object.fromEntries(
-        importers.map((importer) => [
-          importer,
-          'import { SHARED } from "./shared.ts";\nexport const IMPORTED = SHARED;\n',
-        ]),
-      ),
-      "src/shared.ts": "export const SHARED = 1;\n",
-    });
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const sharedFile = yield* fileSystem.realPath(path.join(directory, "src/shared.ts"));
-    const lookups = { reading: 0, mostReadingAtOnce: 0, realPathsOfTheSharedFile: 0 };
-    const readFileString: typeof fileSystem.readFileString = (file, encoding) =>
-      file.endsWith(".ts")
-        ? Effect.gen(function* () {
-            lookups.reading += 1;
-            lookups.mostReadingAtOnce = Math.max(lookups.mostReadingAtOnce, lookups.reading);
-            yield* Effect.yieldNow;
-            return yield* fileSystem.readFileString(file, encoding);
-          }).pipe(Effect.ensuring(Effect.sync(() => (lookups.reading -= 1))))
-        : fileSystem.readFileString(file, encoding);
-    const realPath: typeof fileSystem.realPath = (file) =>
-      fileSystem.realPath(file).pipe(
-        Effect.tap((real) =>
-          Effect.sync(() => {
-            lookups.realPathsOfTheSharedFile += real === sharedFile ? 1 : 0;
-          }),
-        ),
-      );
-    yield* findImportBoundaryViolations(tsconfigFile).pipe(
-      Effect.provideService(FileSystem.FileSystem, { ...fileSystem, readFileString, realPath }),
+    const project = yield* makeProject(
+      {
+        "package.json": {
+          name: "checked",
+          type: "module",
+          devDependencies: { "@sshkeda/task": "0.26.0" },
+          exports: { ".": "./src/index.ts", "./generated": "./src/generated/index.ts" },
+        },
+        "src/index.ts": [
+          'import { RUN } from "./internal/runner.ts";',
+          "export const ENTRY = [RUN];",
+        ].join("\n"),
+        "src/internal/task.ts": "export const Task = { make: 1 };\n",
+        "src/generated/index.ts": 'import { B } from "./internal/b.ts";\nexport const A = B;\n',
+        "src/generated/internal/b.ts": "export const B = 1;\n",
+        "src/internal/runner.ts":
+          'import { Task } from "@sshkeda/task";\nexport const RUN = Task.make;\n',
+      },
+      'lintConfig({ src: { cannotImport: ["src/generated"] } })',
+      {
+        compilerOptions: {
+          ...PROJECT_FIELDS.compilerOptions,
+          paths: { "@sshkeda/task": ["./src/internal/task.ts"] },
+        },
+      },
     );
-    expect(lookups.mostReadingAtOnce).toBeGreaterThan(1);
-    expect(lookups.realPathsOfTheSharedFile).toBeLessThan(importers.length);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+    const output = yield* checkOutput({ ...project, selectors: ["checker-queries"] });
+    expect(output).toEqual({
+      status: 0,
+      tasks: {
+        "checker-queries": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [],
+    });
+  }).pipe(Effect.scoped),
 });

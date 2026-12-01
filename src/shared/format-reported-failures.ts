@@ -31,3 +31,6 @@ export const printableErrorWith = (
   ...(printable.location === undefined ? {} : { location: printable.location }),
   message: replacement.message ?? printable.message,
 });
+
+export const joinedWithAnd = (items: readonly string[]) =>
+  new Intl.ListFormat("en", { type: "conjunction" }).format(items);

@@ -1,20 +1,22 @@
-import type { Context, CreateRule, ESTree } from "@oxlint/plugins";
+import type { Context, CreateRule, ESTree, Visitor } from "@oxlint/plugins";
 import { Schema } from "effect";
 
 import {
-  equivalentModuleSpecifiers,
-  REPLACES_THE_CONSOLE,
-} from "../shared/bans-each-permission-lifts.ts";
-import { CONSOLE_REPLACED } from "../shared/record-and-grant-permissions-by-path.ts";
+  CONSOLE_EXPORT,
+  CONSOLE_REPLACED,
+  NODE_CONSOLE,
+  RULE_REGISTRY,
+} from "../lib/rule-registry/index.ts";
+import { CONSOLE, equivalentModuleSpecifiers } from "../shared/bans-each-permission-lifts.ts";
 import { decodeRuleOptions, ruleOptionsJsonSchema } from "./describe-and-decode-rule-options.ts";
 import {
   importsOnlyTypes,
+  isGlobalReference,
+  memberName,
   moduleExportName,
   staticKeyName,
 } from "./resolve-what-an-expression-imports.ts";
 
-const NODE_CONSOLE = "node:console";
-const CONSOLE_EXPORT = "Console";
 const NODE_CONSOLE_SPECIFIERS: ReadonlySet<string> = new Set(
   equivalentModuleSpecifiers(NODE_CONSOLE),
 );
@@ -29,10 +31,7 @@ const isTheConsoleExport = (specifier: ESTree.ImportDeclaration["specifiers"][nu
 export const noNodeConsole = {
   meta: {
     type: "problem",
-    messages: {
-      outsideTheGrant: `${CONSOLE_EXPORT} from {{module}} is used outside a file allowed ${REPLACES_THE_CONSOLE}`,
-      forbiddenForm: `{{module}} is imported in a way no file may. A file allowed ${REPLACES_THE_CONSOLE} may import only ${CONSOLE_EXPORT} from ${NODE_CONSOLE}`,
-    },
+    messages: RULE_REGISTRY.nodeConsole.messages,
     schema: ruleOptionsJsonSchema(NODE_CONSOLE_OPTIONS),
   },
   create(context: Pick<Context, "options" | "report" | "sourceCode">) {
@@ -75,3 +74,24 @@ export const noNodeConsole = {
     };
   },
 } satisfies CreateRule;
+
+const NO_CONSOLE_OPTIONS = Schema.Struct({
+  allow: Schema.optionalKey(Schema.Array(Schema.String)),
+});
+
+export const consoleMembersNoConsoleReports = {
+  create(context: Pick<Context, "options" | "report" | "sourceCode">) {
+    const allowed = new Set(decodeRuleOptions(NO_CONSOLE_OPTIONS, context.options)?.allow);
+    return {
+      MemberExpression(node) {
+        const name = memberName(node);
+        const isReported =
+          isGlobalReference(node.object, context.sourceCode, CONSOLE) &&
+          (name === undefined || !allowed.has(name));
+        if (isReported) {
+          context.report({ node, message: name ?? CONSOLE });
+        }
+      },
+    } satisfies Visitor;
+  },
+};

@@ -1,18 +1,20 @@
 import { Result, Schema } from "effect";
 
+import { RULE_REGISTRY } from "../../rule-registry/index.ts";
 import { JSON_TEXT } from "./encode-compact-json.ts";
-import {
-  PackageManifestNotObject,
-  PackageManifestUnparsable,
-} from "./project-config-and-tool-errors.ts";
 
-export const JSON_OBJECT = Schema.Record(Schema.String, Schema.Json);
+const { PackageManifestNotObject, PackageManifestUnparsable } =
+  RULE_REGISTRY.layout.manifestLayout.violations;
 
-export const packageManifestObject = (
+const JSON_OBJECT = RULE_REGISTRY.layout.manifestLayout.jsonObject;
+
+export const decodedPackageManifestObject = (
   path: string,
-  text: string,
-): Result.Result<typeof JSON_OBJECT.Type, PackageManifestNotObject | PackageManifestUnparsable> => {
-  const json = Schema.decodeResult(JSON_TEXT)(text);
+  json: Result.Result<unknown, Schema.SchemaError>,
+): Result.Result<
+  typeof JSON_OBJECT.Type,
+  typeof PackageManifestNotObject.Type | typeof PackageManifestUnparsable.Type
+> => {
   if (Result.isFailure(json)) {
     return Result.fail(
       new PackageManifestUnparsable({ location: path, reason: json.failure.message }),
@@ -26,3 +28,6 @@ export const packageManifestObject = (
   }
   return Result.succeed(object.success);
 };
+
+export const packageManifestObject = (path: string, text: string) =>
+  decodedPackageManifestObject(path, Schema.decodeResult(JSON_TEXT)(text));

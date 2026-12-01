@@ -45,9 +45,13 @@ const eachViolationOf = (
   });
 };
 
-const exitError = (exited: ToolExited, notes: readonly string[]): PrintableError => ({
+const exitError = (
+  exited: ToolExited,
+  notes: readonly string[],
+  standardError: string,
+): PrintableError => ({
   tag: exited._tag,
-  message: [`${exited.program} exited with code ${exited.code}`, ...notes, exited.standardError]
+  message: [`${exited.program} exited with code ${exited.code}`, ...notes, standardError]
     .filter((line) => line !== "")
     .join("\n"),
 });
@@ -59,10 +63,12 @@ export const quietToolFailure =
       {
         readonly violations: readonly PrintableError[];
         readonly notes: readonly string[];
+        readonly unreadable?: readonly ToolReportUndecodable[];
       },
       ToolReportUndecodable,
       ReportRequirements
     >,
+    standardErrorOf = (exited: ToolExited) => exited.standardError,
   ) =>
   <Success, Failure extends Parameters<typeof eachViolationOf>[0], Requirements>(
     effect: Effect.Effect<Success, Failure | ToolExited, Requirements>,
@@ -78,11 +84,17 @@ export const quietToolFailure =
             failQuietly(
               tool,
               exited,
-              Arrays.prepend(report.violations, exitError(exited, report.notes)),
+              Arrays.appendAll(
+                (report.unreadable ?? []).map((unreadable) => printableError(unreadable)),
+                [exitError(exited, report.notes, standardErrorOf(exited)), ...report.violations],
+              ),
             ),
           ),
           Effect.catchTag("ToolReportUndecodable", (unreadableReport) =>
-            failQuietly(tool, exited, [printableError(unreadableReport), exitError(exited, [])]),
+            failQuietly(tool, exited, [
+              printableError(unreadableReport),
+              exitError(exited, [], standardErrorOf(exited)),
+            ]),
           ),
         ),
       ),

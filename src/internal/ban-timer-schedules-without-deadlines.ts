@@ -1,7 +1,7 @@
 import type { Context, CreateRule, ESTree } from "@oxlint/plugins";
 import { Schema } from "effect";
 
-import { SCHEDULE_MESSAGES } from "../shared/lint-rule-messages-and-patterns.ts";
+import { RULE_REGISTRY, SCHEDULES_ALLOWED_WITH_DEADLINE } from "../lib/rule-registry/index.ts";
 import { decodeRuleOptions, ruleOptionsJsonSchema } from "./describe-and-decode-rule-options.ts";
 import {
   effectModuleReference,
@@ -11,17 +11,8 @@ import {
 
 const TWO_ARGUMENTS = 2;
 
-export const POLLING_OPERATIONS = new Set([
-  "retry",
-  "repeat",
-  "retryOrElse",
-  "repeatOrElse",
-  "schedule",
-  "scheduleFrom",
-]);
 const RETRY_OPERATIONS = new Set(["retry", "retryOrElse"]);
 const FALLBACK_OPERATIONS = new Set(["retryOrElse", "repeatOrElse"]);
-export const DEADLINE_OPERATIONS = new Set(["timeout", "timeoutOption", "timeoutOrElse"]);
 const COUNT_ONLY_SCHEDULE = "Schedule.recurs";
 const OUTPUT_MAPPING = "Schedule.map";
 const EXPONENTIAL_SCHEDULE = "Schedule.exponential";
@@ -52,7 +43,7 @@ const isUntimed = (usage: string) =>
 const isFunctionExpression = (node: ESTree.Node) =>
   node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression";
 
-const TIMED_SCHEDULES = ["banned", "allowedWithDeadline"] as const;
+const TIMED_SCHEDULES = ["banned", SCHEDULES_ALLOWED_WITH_DEADLINE] as const;
 
 const SCHEDULE_OPTIONS = Schema.Struct({
   timedSchedules: Schema.optionalKey(Schema.Literals(TIMED_SCHEDULES)),
@@ -70,7 +61,7 @@ export const scheduleVisitors = ({
       return false;
     }
     const operation = effectOperation(node.callee, context.sourceCode);
-    return operation !== undefined && DEADLINE_OPERATIONS.has(operation);
+    return operation !== undefined && RULE_REGISTRY.schedules.deadlineOperations.has(operation);
   };
 
   const pollingOperation = (node: ESTree.Node) => {
@@ -78,7 +69,8 @@ export const scheduleVisitors = ({
       return;
     }
     const operation = effectOperation(node.callee, context.sourceCode);
-    const isPollingOperation = operation !== undefined && POLLING_OPERATIONS.has(operation);
+    const isPollingOperation =
+      operation !== undefined && RULE_REGISTRY.schedules.pollingOperations.has(operation);
     return isPollingOperation ? operation : undefined;
   };
 
@@ -309,8 +301,7 @@ export const scheduleVisitors = ({
 
 export const noSchedules = {
   meta: {
-    type: "problem",
-    messages: SCHEDULE_MESSAGES,
+    ...RULE_REGISTRY.schedules.meta,
     schema: ruleOptionsJsonSchema(SCHEDULE_OPTIONS),
   },
   create(context: Pick<Context, "options" | "report" | "sourceCode">) {

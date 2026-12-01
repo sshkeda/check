@@ -1,33 +1,27 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { fileNameOf, isEntryFileName } from "../shared/match-file-names-and-path-prefixes.ts";
 import { resolvedVariable } from "./resolve-what-an-expression-imports.ts";
 
-const WORD_START = /(?<!^)(?=[A-Z][a-z])/gu;
-const ACRONYM = /^[A-Z]+$/u;
-const VOWEL_SOUND_START = /^(?:[aeio]|up)/u;
-const UNDEFINED = "undefined";
-const EXPORTABLE_DECLARATIONS: ReadonlySet<string> = new Set([
-  "TSTypeAliasDeclaration",
-  "TSInterfaceDeclaration",
-  "TSImportEqualsDeclaration",
-]);
-const WIRING_STATEMENTS: ReadonlySet<string> = new Set([
-  "ImportDeclaration",
-  "TSImportEqualsDeclaration",
-  "ExportAllDeclaration",
-  "TSNamespaceExportDeclaration",
-]);
-const CONSTANT = "const";
-const METHOD_KINDS = { get: "a getter", set: "a setter" } as const;
+const {
+  WORD_START,
+  ACRONYM,
+  VOWEL_SOUND_START,
+  UNDEFINED,
+  EXPORTABLE_DECLARATIONS,
+  WIRING_STATEMENTS,
+  CONSTANT,
+  METHOD_KINDS,
+} = RULE_REGISTRY.indexLogic.patterns;
 
 const kindOf = (node: ESTree.Node) => {
   if (node.type === "TSModuleDeclaration") {
     return `a ${node.kind} declaration`;
   }
   const words = node.type
-    .replace(WORD_START, " ")
+    .replaceAll(WORD_START, " ")
     .split(" ")
     .map((word) => (ACRONYM.test(word) ? word : word.toLowerCase()))
     .join(" ");
@@ -73,14 +67,7 @@ const partsOf = (node: ESTree.Node) => {
 };
 
 export const noIndexLogic = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      holds: "index file holds {{kind}}",
-      outsideAnExport: "index file holds {{kind}} outside an export statement",
-      readsGlobal: "index file reads the global {{name}}",
-    },
-  },
+  meta: RULE_REGISTRY.indexLogic.meta,
   create(context) {
     if (!isEntryFileName(fileNameOf(context.filename))) {
       return {};

@@ -1,30 +1,29 @@
-import { Context, Deferred, Effect, Option, Predicate, Schema } from "effect";
-import type { Duration } from "effect";
-import { API } from "typescript/unstable/async";
-import type { InternalAPI } from "typescript/unstable/async";
-
 import {
-  TypeScriptApiFailed,
-  TypeScriptApiProcessStopped,
-} from "./project-config-and-tool-errors.ts";
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Option,
+  Queue,
+  Ref,
+  Scope,
+} from "effect";
+import { API } from "typescript/unstable/async";
+import type { Program } from "typescript/unstable/async";
+
+import { TypeScriptApiProcessStopped } from "./project-config-and-tool-errors.ts";
+import { ownTypeScriptRequests } from "./request-typescript-facts.ts";
+import { typeScriptApiPipe, typescriptApiChild } from "./start-typescript-api-transport.ts";
 
 const TYPESCRIPT_REQUEST_DEADLINE = "10 minutes";
-
-const EXIT_DEADLINE = "10 seconds";
-
-const STARTING = "start";
-
-const CLIENT_CHANGED = "the TypeScript API client no longer exposes the process Check watches";
-
-const CLOSED = "the TypeScript API was closed";
-
+const OUTPUT_SHUTDOWN_LIMIT = "5 seconds";
 const OUTPUT_CLOSED = "the TypeScript API process closed its output";
-
-const TERMINATING_SIGNAL = "SIGKILL";
-
-const API_CLIENT_FIELD = "client";
-
-const CLIENT_PROCESS_FIELD = "process";
+const FORCE_STOP = "SIGKILL";
+const ZERO_NANOSECONDS = 0n;
 
 export const TypeScriptApiLaunch = Context.Reference<{
   readonly tsserverPath?: string;
@@ -33,172 +32,328 @@ export const TypeScriptApiLaunch = Context.Reference<{
   defaultValue: () => ({ requestDeadline: TYPESCRIPT_REQUEST_DEADLINE }),
 });
 
-const CLIENT_MEMBERS = [
-  "connect",
-  "apiRequest",
-  "close",
-] as const satisfies readonly (keyof ConstructorParameters<typeof InternalAPI>[0])[];
-
-const TYPESCRIPT_API_CLIENT = Schema.declare(
-  (value): value is ConstructorParameters<typeof InternalAPI>[0] =>
-    CLIENT_MEMBERS.every((member) => Predicate.hasProperty(value, member)),
-);
-
-const PROCESS_MEMBERS = ["once", "on", "kill", "stdout", "exitCode", "signalCode"] as const;
-
-const OUTPUT_MEMBERS = ["once", "destroyed"] as const;
-
-const isWatchableProcess = Schema.is(
-  Schema.declare(
-    (
-      value,
-    ): value is {
-      readonly stdout: {
-        readonly destroyed: boolean;
-        once(event: "close", listener: () => void): void;
-      } | null;
-      readonly exitCode: number | null;
-      readonly signalCode: NodeJS.Signals | null;
-      once(
-        event: "exit",
-        listener: (code: number | null, signal: NodeJS.Signals | null) => void,
-      ): void;
-      on(event: "error", listener: (error: Error) => void): void;
-      kill(signal: NodeJS.Signals): boolean;
-    } => {
-      const hasProcessMembers = PROCESS_MEMBERS.every((member) =>
-        Predicate.hasProperty(value, member),
-      );
-      const output = Predicate.hasProperty(value, "stdout") ? value.stdout : undefined;
-      const hasOutputMembers =
-        output === null || OUTPUT_MEMBERS.every((member) => Predicate.hasProperty(output, member));
-      return hasProcessMembers && hasOutputMembers;
-    },
-  ),
-);
-
-const stopWith = (
+const watchRequestDeadlines = (
   stopped: Deferred.Deferred<never, TypeScriptApiProcessStopped>,
-  child: { kill(signal: NodeJS.Signals): boolean },
-  reason: string,
-) => {
-  Deferred.doneUnsafe(stopped, Effect.fail(new TypeScriptApiProcessStopped({ reason })));
-  child.kill(TERMINATING_SIGNAL);
-};
-
-const exitReason = (code: number | null, signal: NodeJS.Signals | null, outputClosed: boolean) => {
-  if (code !== null) {
-    return `the TypeScript API process exited with code ${code}`;
-  }
-  return outputClosed ? OUTPUT_CLOSED : `the TypeScript API process exited on signal ${signal}`;
-};
-
-const watchedProcess = (
-  client: ConstructorParameters<typeof InternalAPI>[0],
-  stopped: Deferred.Deferred<never, TypeScriptApiProcessStopped>,
-  exited: Deferred.Deferred<void>,
-) => {
-  const child: unknown = client[CLIENT_PROCESS_FIELD];
-  if (!isWatchableProcess(child)) {
-    return Option.none();
-  }
-  const output = { closed: false };
-  const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-    stopWith(stopped, child, exitReason(code, signal, output.closed));
-    Deferred.doneUnsafe(exited, Effect.void);
-  };
-  const onOutputClosed = () => {
-    output.closed = true;
-    child.kill(TERMINATING_SIGNAL);
-  };
-  child.once("exit", onExit);
-  child.on("error", (error) => {
-    stopWith(stopped, child, `the TypeScript API process failed: ${error.message}`);
-  });
-  child.stdout?.once("close", onOutputClosed);
-  const hasExited = child.exitCode !== null || child.signalCode !== null;
-  if (hasExited) {
-    onExit(child.exitCode, child.signalCode);
-  }
-  if (child.stdout?.destroyed === true) {
-    onOutputClosed();
-  }
-  return Option.some(child);
-};
-
-const startupFailed = (reason: string) => new TypeScriptApiFailed({ operation: STARTING, reason });
-
-const startupStep = <Value>(step: () => Promise<Value>) =>
-  Effect.tryPromise({ try: step, catch: (cause) => startupFailed(String(cause)) });
-
-const answered = <Answer>(
-  stopped: Deferred.Deferred<never, TypeScriptApiProcessStopped>,
-  child: Parameters<typeof stopWith>[1],
   requestDeadline: `${number} ${Duration.Unit}`,
-  request: () => Promise<Answer>,
+  stopWith: (reason: string) => void,
 ) =>
   Effect.gen(function* () {
-    if (yield* Deferred.isDone(stopped)) {
-      return yield* Deferred.await(stopped);
+    const clock = yield* Clock.Clock;
+    const wake = yield* Queue.sliding<true>(1);
+    const deadlines = new Map<symbol, bigint>();
+    const limit = Duration.toNanos(requestDeadline);
+    const whenStopped = Deferred.await(stopped).pipe(
+      Effect.catchTag("TypeScriptApiProcessStopped", () => Effect.void),
+    );
+    const watch = (): Effect.Effect<void> =>
+      Effect.suspend(() => {
+        if (Deferred.isDoneUnsafe(stopped)) {
+          return Effect.void;
+        }
+        const oldest = deadlines.values().next().value;
+        if (oldest === undefined) {
+          return Effect.raceFirst(Effect.asVoid(Queue.take(wake)), whenStopped).pipe(
+            Effect.andThen(watch),
+          );
+        }
+        const remaining = oldest - clock.monotonicTimeNanosUnsafe();
+        if (remaining <= ZERO_NANOSECONDS) {
+          return Effect.sync(() => {
+            stopWith(`the TypeScript API process did not answer within ${requestDeadline}`);
+          });
+        }
+        return whenStopped.pipe(
+          Effect.timeoutOption(Duration.nanos(remaining)),
+          Effect.andThen(watch),
+        );
+      });
+    yield* Effect.forkScoped(watch());
+    return {
+      started: (ticket: symbol) => {
+        if (Option.isNone(limit)) {
+          return;
+        }
+        const wakesWatch = deadlines.size === 0;
+        deadlines.set(ticket, clock.monotonicTimeNanosUnsafe() + limit.value);
+        if (wakesWatch) {
+          Queue.offerUnsafe(wake, true);
+        }
+      },
+      completed: (ticket: symbol) => {
+        deadlines.delete(ticket);
+      },
+    };
+  });
+
+export const guardRequests = (
+  stopped: Deferred.Deferred<never, TypeScriptApiProcessStopped>,
+  initialized: Deferred.Deferred<void>,
+  initializing: Ref.Ref<Option.Option<Deferred.Deferred<void>>>,
+  deadlines: Effect.Success<ReturnType<typeof watchRequestDeadlines>>,
+  wire: { readonly count: () => number; readonly forgetThrough: (sequence: number) => void },
+  scope: Scope.Scope,
+) => {
+  const pending = new Map<
+    symbol,
+    { readonly promise: Promise<unknown>; readonly startedAfter: number }
+  >();
+  const afterStop = Deferred.await(stopped);
+  const forgetRequest = (ticket: symbol) => {
+    pending.delete(ticket);
+    const earliest = pending.values().next().value;
+    wire.forgetThrough(earliest?.startedAfter ?? wire.count());
+  };
+  const settled = (
+    ticket: symbol,
+    outcome: Exit.Exit<unknown, unknown>,
+    release: Effect.Effect<void>,
+  ) => {
+    const forget = Effect.sync(() => {
+      forgetRequest(ticket);
+    });
+    const interrupted = Exit.isFailure(outcome) && Cause.hasInterruptsOnly(outcome.cause);
+    const abandoned = interrupted ? pending.get(ticket) : undefined;
+    if (abandoned === undefined) {
+      return Effect.andThen(interrupted ? Effect.void : forget, release);
     }
-    return yield* Effect.raceFirst(Effect.promise(request), Deferred.await(stopped)).pipe(
-      Effect.timeoutOrElse({
-        duration: requestDeadline,
-        orElse: () =>
-          Effect.sync(() => {
-            stopWith(
-              stopped,
-              child,
-              `the TypeScript API process did not answer within ${requestDeadline}`,
+    return Effect.tryPromise({ try: () => abandoned.promise, catch: String }).pipe(
+      Effect.ignore,
+      Effect.andThen(forget),
+      Effect.andThen(release),
+      Effect.forkIn(scope, { startImmediately: true }),
+      Effect.asVoid,
+    );
+  };
+  const guard = <Value, Failure>(
+    request: () => Promise<Value>,
+    rejected: (cause: unknown) => Failure,
+  ) => {
+    const sendNow = (ticket: symbol) =>
+      Effect.gen(function* () {
+        if (Deferred.isDoneUnsafe(stopped)) {
+          return yield* afterStop;
+        }
+        return yield* Effect.tryPromise({
+          try: () => {
+            const startedAfter = wire.count();
+            const promise = request();
+            pending.set(ticket, { promise, startedAfter });
+            return promise;
+          },
+          catch: rejected,
+        });
+      });
+    const send = (ticket: symbol): Effect.Effect<Value, Failure | TypeScriptApiProcessStopped> =>
+      Effect.gen(function* () {
+        if (Deferred.isDoneUnsafe(stopped)) {
+          return yield* afterStop;
+        }
+        if (Deferred.isDoneUnsafe(initialized)) {
+          return yield* sendNow(ticket).pipe(
+            Effect.onExit((outcome) => settled(ticket, outcome, Effect.void)),
+          );
+        }
+        const startUp = yield* Deferred.make<void>();
+        const releaseStartUp = Ref.update(initializing, (current) => {
+          const isThisStartUp = Option.isSome(current) && current.value === startUp;
+          return isThisStartUp ? Option.none() : current;
+        }).pipe(Effect.andThen(Deferred.done(startUp, Exit.void)), Effect.asVoid);
+        return yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const earlier = yield* Ref.modify(initializing, (first) => [
+              first,
+              Option.isSome(first) ? first : Option.some(startUp),
+            ]);
+            if (Option.isSome(earlier)) {
+              yield* restore(Deferred.await(earlier.value));
+              return yield* restore(send(ticket));
+            }
+            return yield* restore(sendNow(ticket)).pipe(
+              Effect.onExit((outcome) => settled(ticket, outcome, releaseStartUp)),
             );
-          }).pipe(Effect.andThen(Deferred.await(stopped))),
+          }),
+        );
+      });
+    return Effect.suspend(() => {
+      const ticket = Symbol();
+      return Effect.gen(function* () {
+        deadlines.started(ticket);
+        return yield* send(ticket);
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            deadlines.completed(ticket);
+          }),
+        ),
+      );
+    }).pipe(
+      Effect.matchEffect({
+        onFailure: (failure) => (Deferred.isDoneUnsafe(stopped) ? afterStop : Effect.fail(failure)),
+        onSuccess: (value) => (Deferred.isDoneUnsafe(stopped) ? afterStop : Effect.succeed(value)),
       }),
     );
-  });
+  };
+  const drained = Effect.suspend(() =>
+    Effect.forEach(
+      [...pending.values()],
+      ({ promise }) => Effect.tryPromise({ try: () => promise, catch: String }).pipe(Effect.ignore),
+      { concurrency: "unbounded", discard: true },
+    ),
+  );
+  return { guard, drained };
+};
 
-const startedSession = (sourceTextOverrides: ReadonlyMap<string, string>) =>
+export const openedApiOn = (
+  { child, stop }: Effect.Success<ReturnType<typeof typescriptApiChild>>,
+  sourceTextOverrides: ReadonlyMap<string, string>,
+) =>
   Effect.gen(function* () {
-    const { requestDeadline, ...spawnOptions } = yield* TypeScriptApiLaunch;
-    const api = new API(
-      sourceTextOverrides.size === 0
-        ? spawnOptions
-        : { ...spawnOptions, fs: { readFile: (fileName) => sourceTextOverrides.get(fileName) } },
-    );
-    const client = yield* Schema.decodeUnknownEffect(TYPESCRIPT_API_CLIENT)(
-      api[API_CLIENT_FIELD],
-    ).pipe(Effect.mapError(() => startupFailed(CLIENT_CHANGED)));
+    const { requestDeadline } = yield* TypeScriptApiLaunch;
     const stopped = yield* Deferred.make<never, TypeScriptApiProcessStopped>();
+    const initialized = yield* Deferred.make<void>();
+    const initializing = yield* Ref.make(Option.none<Deferred.Deferred<void>>());
+    const wakeInitializingRequests = () => {
+      const waiting = Ref.getUnsafe(initializing);
+      if (Option.isSome(waiting)) {
+        Deferred.doneUnsafe(waiting.value, Effect.void);
+      }
+    };
     const exited = yield* Deferred.make<void>();
-    yield* startupStep(() => client.connect());
-    const watched = yield* Effect.try({
-      try: () => watchedProcess(client, stopped, exited),
-      catch: (cause) => startupFailed(String(cause)),
+    const closedOutput = yield* Deferred.make<void>();
+    const stopWith = (reason: string) => {
+      Deferred.doneUnsafe(stopped, Effect.fail(new TypeScriptApiProcessStopped({ reason })));
+      stop();
+    };
+    const output = { closed: false };
+    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      const closedByCheck = output.closed && signal === FORCE_STOP;
+      const signalReason = closedByCheck
+        ? OUTPUT_CLOSED
+        : `the TypeScript API process exited on signal ${signal}`;
+      const reason =
+        code === null ? signalReason : `the TypeScript API process exited with code ${code}`;
+      Deferred.doneUnsafe(stopped, Effect.fail(new TypeScriptApiProcessStopped({ reason })));
+      Deferred.doneUnsafe(exited, Effect.void);
+    };
+    const onOutputClosed = () => {
+      output.closed = true;
+      stop();
+      Deferred.doneUnsafe(closedOutput, Effect.void);
+    };
+    child.once("exit", onExit);
+    child.on("error", (error) => {
+      stopWith(`the TypeScript API process failed: ${error.message}`);
     });
-    if (Option.isNone(watched)) {
-      yield* startupStep(() => client.close());
-      return yield* startupFailed(CLIENT_CHANGED);
+    child.stdout.once("close", onOutputClosed);
+    const hasExited = child.exitCode !== null || child.signalCode !== null;
+    if (hasExited) {
+      onExit(child.exitCode, child.signalCode);
     }
-    const child = watched.value;
-    const runPromise = Effect.runPromiseWith(yield* Effect.context());
-    const send = client.apiRequest.bind(client);
-    client.apiRequest = <Answer>(...request: Parameters<typeof send>) =>
-      runPromise(answered(stopped, child, requestDeadline, () => send<Answer>(...request)));
-    return { api, client, child, stopped, exited };
-  });
-
-const closedSession = ({
-  client,
-  child,
-  stopped,
-  exited,
-}: Effect.Success<ReturnType<typeof startedSession>>) =>
-  Effect.gen(function* () {
-    stopWith(stopped, child, CLOSED);
-    yield* Effect.promise(() => client.close());
-    yield* Deferred.await(exited).pipe(Effect.timeoutOption(EXIT_DEADLINE));
+    if (child.stdout.destroyed) {
+      onOutputClosed();
+    }
+    yield* Effect.forkScoped(
+      Deferred.await(closedOutput).pipe(
+        Effect.andThen(
+          Deferred.await(exited).pipe(
+            Effect.timeoutOrElse({
+              duration: OUTPUT_SHUTDOWN_LIMIT,
+              orElse: () =>
+                Effect.sync(() => {
+                  stopWith(OUTPUT_CLOSED);
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+    const work = { requests: 0 };
+    const relay = yield* typeScriptApiPipe(
+      child,
+      sourceTextOverrides,
+      stopWith,
+      (isInitialized) => {
+        work.requests += 1;
+        const firstReadyRequest = isInitialized && Deferred.doneUnsafe(initialized, Effect.void);
+        if (firstReadyRequest) {
+          wakeInitializingRequests();
+        }
+        return work.requests;
+      },
+    );
+    const api = new API({ pipe: relay.pipe });
+    const deadlines = yield* watchRequestDeadlines(stopped, requestDeadline, stopWith);
+    const { guard, drained } = guardRequests(
+      stopped,
+      initialized,
+      initializing,
+      deadlines,
+      { count: () => work.requests, forgetThrough: relay.forgetRequestsThrough },
+      yield* Effect.scope,
+    );
+    ownTypeScriptRequests(api, guard);
+    const closed = yield* Effect.forkScoped(
+      Deferred.await(stopped).pipe(
+        Effect.flip,
+        Effect.tap(({ reason }) =>
+          Effect.sync(() => {
+            relay.discardChildTraffic(reason);
+            wakeInitializingRequests();
+          }),
+        ),
+        Effect.andThen(drained),
+        Effect.andThen(Effect.promise(() => api.close())),
+        Effect.ensuring(Effect.sync(relay.close)),
+      ),
+    );
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        stopWith("the TypeScript API was closed");
+      }).pipe(
+        Effect.andThen(Fiber.join(closed)),
+        Effect.ensuring(
+          Effect.suspend(() =>
+            Effect.withSpan(Effect.void, "typescript-api-requests", {
+              attributes: { "check.typescript.requests": work.requests },
+            }),
+          ),
+        ),
+      ),
+    );
+    return api;
   });
 
 export const openedApi = (sourceTextOverrides: ReadonlyMap<string, string>) =>
-  Effect.acquireRelease(startedSession(sourceTextOverrides), closedSession).pipe(
-    Effect.map(({ api }) => api),
-  );
+  Effect.gen(function* () {
+    const { tsserverPath } = yield* TypeScriptApiLaunch;
+    const startup = yield* Scope.fork(yield* Effect.scope);
+    return yield* typescriptApiChild(tsserverPath, sourceTextOverrides.size > 0).pipe(
+      Effect.flatMap((started) => openedApiOn(started, sourceTextOverrides)),
+      Scope.provide(startup),
+      Effect.onError((cause) => Scope.close(startup, Exit.failCause(cause))),
+    );
+  });
+
+export const shareSourceFileRequests = (
+  read: Program["getSourceFile"],
+): Program["getSourceFile"] => {
+  const pending = new Map<string, ReturnType<typeof read>>();
+  return (file) => {
+    if (typeof file !== "string") {
+      return read(file);
+    }
+    const request =
+      pending.get(file) ??
+      Effect.runPromise(
+        Effect.promise(() => read(file)).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              pending.delete(file);
+            }),
+          ),
+        ),
+      );
+    pending.set(file, request);
+    return request;
+  };
+};

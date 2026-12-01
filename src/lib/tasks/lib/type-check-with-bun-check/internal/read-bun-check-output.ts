@@ -1,17 +1,21 @@
 import type { PrintableError } from "@sshkeda/task/errors";
 
-import { FORMAT_CONFIG_FILE } from "../../../../../shared/config-file-names.ts";
 import {
   printableError,
   printableErrorWith,
 } from "../../../../../shared/format-reported-failures.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import { linesOf } from "../../../shared/run-tools-and-decode-their-reports.ts";
-import { TypeCheckLineUnrecognized } from "./type-check-errors.ts";
 
-const LOCATED_TYPE_CHECK_VIOLATION =
-  /^(?<file>.+)\((?<line>\d+),(?<column>\d+)\): error (?<code>TS\d+): (?<message>.*)$/u;
-const UNLOCATED_TYPE_CHECK_VIOLATION = /^error (?<code>TS\d+): (?<message>.*)$/u;
-const CONTINUATION = /^\s+\S/u;
+const {
+  locatedViolation: LOCATED_TYPE_CHECK_VIOLATION,
+  unlocatedViolation: UNLOCATED_TYPE_CHECK_VIOLATION,
+  continuation: CONTINUATION,
+  summary: SUMMARY,
+  summaryRow: SUMMARY_ROW,
+  isInARefusedFormatConfig,
+  TypeCheckLineUnrecognized,
+} = RULE_REGISTRY.bunTypeCheck;
 
 const readLine = (
   read: { readonly violations: PrintableError[]; readonly continues: boolean },
@@ -54,18 +58,35 @@ const readLine = (
   return { violations: read.violations, continues: false };
 };
 
-const isInTheFormatConfig = (violation: PrintableError) =>
-  violation.location?.startsWith(`${FORMAT_CONFIG_FILE}:`) === true;
+export const bunCheckLinesWithoutRecap = (output: string) => {
+  const recap = { readingRows: false };
+  return linesOf(output).filter((line) => {
+    if (SUMMARY.test(line.trim())) {
+      recap.readingRows = true;
+      return false;
+    }
+    const isRecapRow = recap.readingRows && SUMMARY_ROW.test(line);
+    if (isRecapRow) {
+      return false;
+    }
+    recap.readingRows = false;
+    return true;
+  });
+};
 
-export const typeCheckReport = (standardOutput: string, isFormatConfigRefused: boolean) => {
+export const typeCheckReport = (
+  standardOutput: string,
+  refusedFormatConfigs: readonly string[],
+) => {
   const read = { violations: new Array<PrintableError>(), continues: false };
-  for (const line of linesOf(standardOutput)) {
+  for (const line of bunCheckLinesWithoutRecap(standardOutput)) {
     read.continues = readLine(read, line).continues;
   }
   const isReportedByTheFormatCheck = (violation: PrintableError) =>
-    isFormatConfigRefused && isInTheFormatConfig(violation);
+    isInARefusedFormatConfig(violation.location, refusedFormatConfigs);
   return {
     violations: read.violations.filter((violation) => !isReportedByTheFormatCheck(violation)),
+    leavesToTheFormatCheck: read.violations.some(isReportedByTheFormatCheck),
     reportsOnlyWhatTheFormatCheckReports:
       read.violations.length > 0 && read.violations.every(isReportedByTheFormatCheck),
     notes: [],

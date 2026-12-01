@@ -1,37 +1,27 @@
-import { Effect, FileSystem, Path } from "effect";
+import { Effect, Path } from "effect";
 
-import { listedBinaryFilesOf } from "../../../shared/find-installed-package-binaries.ts";
-import { PACKAGE_MANIFEST_FILE } from "../../../shared/find-named-package-manifests.ts";
-import { existingPackageFiles } from "../../../shared/list-package-files.ts";
-import { rootManifestIn } from "../../../shared/match-granted-patch-files.ts";
-import { ShebangOutsideBin, ShebangsOutsideBin } from "./shebang-errors.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { ProjectModel } from "../../../shared/build-the-project-model.ts";
 
-const SHEBANG = /^﻿?#!/u;
-
-const FIRST_LINE = 1;
+const { shebangs } = RULE_REGISTRY;
 
 export const findShebangsOutsideBin = (directory: string, files: readonly string[]) =>
   Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const binaryFiles = listedBinaryFilesOf(
-      yield* rootManifestIn(
-        directory,
-        yield* existingPackageFiles(directory, [PACKAGE_MANIFEST_FILE]),
-      ),
-    );
+    const project = yield* ProjectModel;
+    const manifest = yield* project.rootManifestIn(directory);
+    const binaryFiles =
+      manifest === undefined ? undefined : yield* Effect.fromResult(manifest.binaryFiles);
     const startingWithAShebang = yield* Effect.filter(
-      files.filter((file) => !binaryFiles.has(file)),
+      files.filter((file) => binaryFiles?.has(file) !== true),
       (file) =>
-        fileSystem
-          .readFileString(path.join(directory, file))
-          .pipe(Effect.map((text) => SHEBANG.test(text))),
+        project.textAt(path.join(directory, file)).pipe(Effect.map(shebangs.startsWithShebang)),
       { concurrency: "unbounded" },
     );
     if (startingWithAShebang.length > 0) {
-      return yield* new ShebangsOutsideBin({
+      return yield* new shebangs.Failure({
         violations: startingWithAShebang.map(
-          (file) => new ShebangOutsideBin({ location: `${file}:${FIRST_LINE}` }),
+          (file) => new shebangs.Violation({ location: shebangs.locationOf(file) }),
         ),
       });
     }

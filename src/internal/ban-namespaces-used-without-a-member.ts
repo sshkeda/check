@@ -1,11 +1,10 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { everyBanOf, RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
-  everyBanOf,
   MODULE_PATTERN_WILDCARD,
   moduleSpecifiersOfGlobalObject,
-  PERMISSION_BANS,
 } from "../shared/bans-each-permission-lifts.ts";
 import { bansByKind, modulePatternMatcher } from "./match-banned-modules-and-globals.ts";
 import {
@@ -18,10 +17,8 @@ import {
   unwrappedExpression,
 } from "./resolve-what-an-expression-imports.ts";
 
-const EFFECT_PACKAGE = /^(?:effect|@effect\/[^/]+)(?:\/|$)/u;
-const MODULE_FILE = /\/[A-Z]\w*$/u;
-const MODULE_NAME = /^[A-Z]/u;
-const LINE_BREAKS = /\s*(?:\r\n|[\n\r])\s*/gu;
+const { EFFECT_PACKAGE, MODULE_FILE, MODULE_NAME, LINE_BREAKS } =
+  RULE_REGISTRY.namespaceAliases.namespaces;
 
 const isEffectModule = (imported: NonNullable<ReturnType<typeof importedExpression>>) => {
   if (!EFFECT_PACKAGE.test(imported.module)) {
@@ -34,7 +31,7 @@ const isEffectModule = (imported: NonNullable<ReturnType<typeof importedExpressi
   return first === undefined || (rest.length === 0 && MODULE_NAME.test(first));
 };
 
-const NAMESPACES_OF_IMPORT_BANS = Object.values(PERMISSION_BANS)
+const NAMESPACES_OF_IMPORT_BANS = Object.values(RULE_REGISTRY.permissionBans)
   .flatMap((entry) => bansByKind(everyBanOf(entry)).imports)
   .filter(({ modulePattern }) => modulePattern !== MODULE_PATTERN_WILDCARD)
   .map(({ modulePattern, importNames }) => ({
@@ -117,13 +114,7 @@ export const noNamespaceAliases = (globalObjects: ReadonlySet<string>) => {
     );
   };
   return defineRule({
-    meta: {
-      type: "problem",
-      messages: {
-        wholeNamespace:
-          "{{name}} is used without naming a member, so the bans on its members can't see which one runs",
-      },
-    },
+    meta: RULE_REGISTRY.namespaceAliases.meta,
     create(context) {
       const { sourceCode } = context;
       const isNamespace = (node: ESTree.Node) => {
@@ -144,7 +135,7 @@ export const noNamespaceAliases = (globalObjects: ReadonlySet<string>) => {
           context.report({
             node,
             messageId: "wholeNamespace",
-            data: { name: sourceCode.getText(node).replace(LINE_BREAKS, " ") },
+            data: { name: sourceCode.getText(node).replaceAll(LINE_BREAKS, " ") },
           });
         }
       };

@@ -3,22 +3,7 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect } from "effect";
 
-import { findFileLayoutViolations } from "../../src/lib/tasks/lib/enforce-file-layout/internal/find-file-layout-violations.ts";
-import { loadedLintConfigIn } from "../../src/lib/tasks/shared/load-the-lint-config.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { ProjectQueryCachesLive } from "../../src/lib/tasks/shared/provide-project-query-caches.ts";
-import { makeProject as makeProjectWith } from "../shared/checked-project.ts";
-import { failureAsValue } from "../shared/failure-as-value.ts";
-
-const makeProject = (
-  sources: Parameters<typeof makeProjectWith>[1],
-  lintConfig = "lintConfig({})",
-) =>
-  makeProjectWith(
-    REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT,
-    { ".gitignore": "node_modules\n", ...sources },
-    lintConfig,
-  );
+import { checkOutput } from "../shared/check-output.ts";
 
 const MISPLACED_FILES = {
   "custom.config.ts": "export const VALUE = 1;\n",
@@ -27,22 +12,42 @@ const MISPLACED_FILES = {
   "src/index.ts": "export const VALUE = 1;\n",
 } as const;
 
-export const filePlacementCannotBeGranted = Task.make({
-  name: "misplaced files are reported, and a file-location grant that would lift their placement is refused as an unknown permission",
+const PLACEMENT_DIAGNOSTICS = [
+  "error: [layout] custom.config.ts: MisplacedAtPackageRoot: is code at the package root",
+  "error: [layout] src/internal/index.ts: IndexInInternalOrShared: is an index file directly in internal/",
+  "error: [layout] docs/example.ts: MisplacedAtPackageRoot: is not markdown but sits in docs/",
+] as const;
+
+export const refusesAFileLocationGrant = Task.make({
+  name: "check reports misplaced files and refuses the file-location permission",
   run: Effect.gen(function* () {
-    const ungranted = yield* makeProject(MISPLACED_FILES);
-    const violations = yield* findFileLayoutViolations(ungranted.directory).pipe(failureAsValue);
-    expect(violations._tag).toBe("FileLayoutViolations");
-    expect(violations.message).toContain("custom.config.ts");
-    expect(violations.message).toContain("docs/example.ts");
-    expect(violations.message).toContain("src/internal/index.ts");
-    const granted = yield* makeProject(
-      MISPLACED_FILES,
-      'lintConfig({ "custom.config.ts": { allow: ["file-location"] } })',
-    );
-    const refusal = yield* loadedLintConfigIn(granted.directory).pipe(failureAsValue);
-    expect(refusal._tag).toBe("LintConfigRefused");
-    expect(refusal.message).toContain('"custom.config.ts".allow[0]: Expected "readsConfig"');
-    expect(refusal.message).toContain('got "file-location"');
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+    expect(yield* checkOutput({ selectors: ["layout"], files: MISPLACED_FILES })).toEqual({
+      status: 1,
+      tasks: { layout: "failed", "start-directory": "passed" },
+      diagnostics: [...PLACEMENT_DIAGNOSTICS],
+    });
+    const output = yield* checkOutput({
+      selectors: ["layout", "lint-config"],
+      groupDiagnosticsByTask: true,
+      files: {
+        ...MISPLACED_FILES,
+        "oxlint.config.ts": `import { lintConfig } from "@sshkeda/check";
+export default lintConfig({ "custom.config.ts": { permissions: ["file-location"] } });
+`,
+      },
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "check.ts": "failed",
+        layout: "failed",
+        "lint-config": "failed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        ...PLACEMENT_DIAGNOSTICS,
+        'error: [lint-config] oxlint.config.ts: MalformedGrant: "custom.config.ts".permissions[0]: Expected "readsConfig" | "spawnsCommands" | "opensFileHandles" | "importsDynamically" | "exitsTheProcess" | "usesSqlDatabases" | "writesToTheTerminal" | "usesAbbreviations" | "pollsWithADeadline" | "waitsOnTimers" | "isAnUnlistedDirectory" | "patchesADependency" | "hasAnUnlistedFileType" | "trustsUnverifiedTypes" | "handlesEveryFailure" | "fallsBackToFixedValues" | "replacesTheConsole" | "sendsRawProcessSignals" | "isGeneratedByATool", got "file-location"',
+      ],
+    });
+  }),
 });

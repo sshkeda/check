@@ -1,78 +1,60 @@
 import { Effect, Option } from "effect";
 
-import { fileNameOf } from "../../../../../shared/match-file-names-and-path-prefixes.ts";
-import {
-  FILE_TYPE,
-  GENERATED,
-} from "../../../../../shared/record-and-grant-permissions-by-path.ts";
-import type { PERMISSION_NAMES } from "../../../../../shared/record-and-grant-permissions-by-path.ts";
+import { PACKAGE_MANIFEST_FILE } from "../../../../../shared/config-file-names.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { ProjectModel } from "../../../shared/build-the-project-model.ts";
 import { inEachPackage } from "../../../shared/check-each-nested-package.ts";
-import { listedPackageFiles } from "../../../shared/list-package-files.ts";
-import { loadedLintConfigIn } from "../../../shared/load-the-lint-config.ts";
-import {
-  isGrantedPatchFile,
-  listedPatchesOf,
-  rootManifestIn,
-} from "../../../shared/match-granted-patch-files.ts";
 import { quietViolations } from "../../../shared/print-failures-and-keep-detail-in-the-trace.ts";
-import { toolFileOf } from "../../../shared/tool-file-locations.ts";
-import { FileTypeNotGranted, FileTypeViolations } from "./file-type-errors.ts";
 
-const FILE_TYPES = "file-types";
-const DEFAULT_EXTENSIONS = [".ts", ".tsx", ".md"] as const;
+const { toolFileOf } = RULE_REGISTRY.layout;
 
-export const fileTypeViolations = (
-  paths: readonly string[],
-  grants: readonly {
-    readonly path: string;
-    readonly allow?: readonly (typeof PERMISSION_NAMES)[number][];
-  }[],
-  listedPatchPaths: ReadonlySet<string> = new Set(),
-) =>
-  paths
-    .filter((path) => {
-      const allowedByDefault =
-        DEFAULT_EXTENSIONS.some((extension) => path.endsWith(extension)) ||
-        toolFileOf(path)?.allowsFileType === true;
-      const granted = grants.some(
-        (grant) =>
-          grant.path === path &&
-          grant.allow?.some(
-            (permission) => permission === FILE_TYPE || permission === GENERATED,
-          ) === true,
-      );
-      const isListedGrantedPatch = listedPatchPaths.has(path) && isGrantedPatchFile(path, grants);
-      return !allowedByDefault && !granted && !isListedGrantedPatch;
-    })
-    .map(
-      (path) =>
-        new FileTypeNotGranted({
-          location: path,
-          fileType: /\.[^.]+$/u.exec(fileNameOf(path))?.[0] ?? fileNameOf(path),
-        }),
-    );
+const { fileTypes } = RULE_REGISTRY;
+const { PatchedDependenciesMalformed } = RULE_REGISTRY.layoutGrants;
 
 export const findFileTypeViolations = (directory: string) =>
   Effect.gen(function* () {
-    const { packageFiles } = yield* listedPackageFiles(directory, []);
-    const grants = yield* loadedLintConfigIn(directory).pipe(
+    const project = yield* ProjectModel;
+    const packageFiles = yield* project.listedFilesIn(directory);
+    const grants = yield* project.lintConfigIn(directory).pipe(
+      Effect.map((config) => config.grants),
       Effect.asSome,
       Effect.catchTag("LintConfigRefused", () => Effect.succeedNone),
     );
     if (Option.isNone(grants)) {
       return;
     }
-    const listedPatchPaths = new Set(
-      listedPatchesOf(yield* rootManifestIn(directory, packageFiles)).map(
-        ({ patchPath }) => patchPath,
-      ),
-    );
-    const violations = fileTypeViolations(packageFiles, grants.value, listedPatchPaths);
+    const manifest = yield* project.rootManifestIn(directory);
+    const patches =
+      manifest === undefined
+        ? []
+        : yield* Effect.fromResult(manifest.patches).pipe(
+            Effect.mapError(
+              (error) =>
+                new PatchedDependenciesMalformed({
+                  location: PACKAGE_MANIFEST_FILE,
+                  reason: error.message,
+                }),
+            ),
+          );
+    const listedPatchPaths = new Set(patches.map(({ patchPath }) => patchPath));
+    const violations = packageFiles
+      .filter(
+        (path) =>
+          !fileTypes.isAllowed(
+            path,
+            grants.value,
+            listedPatchPaths,
+            toolFileOf(path)?.allowsFileType === true,
+          ),
+      )
+      .map(
+        (location) => new fileTypes.Finding({ location, fileType: fileTypes.fileTypeOf(location) }),
+      );
     if (violations.length > 0) {
-      return yield* new FileTypeViolations({ violations });
+      return yield* new fileTypes.Failure({ violations });
     }
   });
 
-export const fileTypeViolationsOfEachPackage = inEachPackage(FILE_TYPES, (packageDirectory) =>
-  findFileTypeViolations(packageDirectory).pipe(quietViolations(FILE_TYPES)),
+export const fileTypeViolationsOfEachPackage = inEachPackage(fileTypes.task, (packageDirectory) =>
+  findFileTypeViolations(packageDirectory).pipe(quietViolations(fileTypes.task)),
 );

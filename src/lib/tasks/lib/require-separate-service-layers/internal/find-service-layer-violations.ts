@@ -1,5 +1,4 @@
 import { Effect } from "effect";
-import type { Layer } from "effect";
 import { SyntaxKind } from "typescript/unstable/ast";
 import type { Node, SourceFile } from "typescript/unstable/ast";
 import {
@@ -16,33 +15,36 @@ import {
 import { SignatureKind } from "typescript/unstable/async";
 import type { Checker, Type } from "typescript/unstable/async";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import {
-  CONCURRENT_TYPESCRIPT_REQUESTS,
   nodePosition,
   requiredTypeScriptRequest,
   resolvedSymbols,
   typeMembers,
-  typeScriptRequest,
 } from "../../../shared/query-the-typescript-project.ts";
 import type { openTypeScriptProjects } from "../../../shared/query-the-typescript-project.ts";
-import { ServiceLayerNotSeparate, ServiceLayersRefused } from "./service-layer-errors.ts";
+import {
+  CONCURRENT_TYPESCRIPT_REQUESTS,
+  typeScriptRequest,
+} from "../../../shared/request-typescript-facts.ts";
 
-const LAYER_TYPE_ID = "~effect/Layer" satisfies keyof Layer.Any;
-const SERVICE_TYPE_ID = "~effect/Context/Service";
-const LAYER_ASSIGNMENTS = new Set([
-  SyntaxKind.EqualsToken,
-  SyntaxKind.QuestionQuestionEqualsToken,
-  SyntaxKind.BarBarEqualsToken,
-  SyntaxKind.AmpersandAmpersandEqualsToken,
-]);
+const {
+  layerTypeId: LAYER_TYPE_ID,
+  serviceTypeId: SERVICE_TYPE_ID,
+  assignmentKinds,
+  ServiceLayerNotSeparate,
+  ServiceLayersRefused,
+} = RULE_REGISTRY.serviceLayers;
+
+const LAYER_ASSIGNMENTS = new Set<SyntaxKind>(assignmentKinds.map((kind) => SyntaxKind[kind]));
 
 const hasTypeProperty = (checker: Checker, type: Type, name: string) =>
-  typeScriptRequest("read a service layer property", () =>
+  typeScriptRequest(checker, "read a service layer property", () =>
     checker.getPropertyOfType(type, name),
   ).pipe(Effect.map((property) => property !== undefined));
 
 const isLayerType = (checker: Checker, type: Type) =>
-  typeMembers(type).pipe(
+  typeMembers(checker, type).pipe(
     Effect.flatMap((members) =>
       Effect.forEach(members, (member) => hasTypeProperty(checker, member, LAYER_TYPE_ID)),
     ),
@@ -51,17 +53,17 @@ const isLayerType = (checker: Checker, type: Type) =>
 
 const isLayerOrFactory = (checker: Checker, type: Type) =>
   Effect.gen(function* () {
-    const members = yield* typeMembers(type);
+    const members = yield* typeMembers(checker, type);
     const matches = yield* Effect.forEach(members, (member) =>
       Effect.gen(function* () {
         if (yield* isLayerType(checker, member)) {
           return true;
         }
-        const signatures = yield* typeScriptRequest("read layer factory signatures", () =>
+        const signatures = yield* typeScriptRequest(checker, "read layer factory signatures", () =>
           checker.getSignaturesOfType(member, SignatureKind.Call),
         );
         const returnsLayer = yield* Effect.forEach(signatures, (signature) =>
-          requiredTypeScriptRequest("read a layer factory return type", () =>
+          requiredTypeScriptRequest(checker, "read a layer factory return type", () =>
             checker.getReturnTypeOfSignature(signature),
           ).pipe(Effect.flatMap((returned) => isLayerType(checker, returned))),
         );
@@ -114,7 +116,7 @@ const fileViolations = (checker: Checker, sourceFile: SourceFile, displayName: s
           if (symbol === undefined) {
             return [];
           }
-          const ownerType = yield* typeScriptRequest("read a possible service class", () =>
+          const ownerType = yield* typeScriptRequest(checker, "read a possible service class", () =>
             checker.getTypeOfSymbol(symbol),
           );
           if (ownerType === undefined) {
@@ -123,7 +125,7 @@ const fileViolations = (checker: Checker, sourceFile: SourceFile, displayName: s
           if (!(yield* hasTypeProperty(checker, ownerType, SERVICE_TYPE_ID))) {
             return [];
           }
-          const type = yield* typeScriptRequest("read a possible service layer", () =>
+          const type = yield* typeScriptRequest(checker, "read a possible service layer", () =>
             checker.getTypeAtLocation(candidate.value),
           );
           if (type === undefined) {
@@ -154,7 +156,7 @@ export const findServiceLayerViolations = <OpeningError, OpeningRequirement>(
   >,
 ) =>
   Effect.gen(function* () {
-    const violations: ServiceLayerNotSeparate[] = [];
+    const violations: InstanceType<typeof ServiceLayerNotSeparate>[] = [];
     for (const { checker, sourceFiles } of yield* openedProjects) {
       for (const { sourceFile, displayName } of sourceFiles) {
         violations.push(...(yield* fileViolations(checker, sourceFile, displayName)));

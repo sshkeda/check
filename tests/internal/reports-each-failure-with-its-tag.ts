@@ -1,292 +1,273 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Effect, FileSystem, Path, Array as Arrays, flow } from "effect";
-import { parseSync } from "oxc-parser";
-import type { Expression } from "oxc-parser";
+import { Effect, FileSystem, Path, Schema } from "effect";
 
-import plugin from "../../src/index.ts";
-import { effectViolationsReport } from "../../src/lib/tasks/lib/check-effect-diagnostics-with-effect-tsgo/internal/read-effect-tsgo-json-report.ts";
-import { pathViolations } from "../../src/lib/tasks/lib/enforce-file-layout/internal/find-file-layout-violations.ts";
-import { oxlintReport } from "../../src/lib/tasks/lib/lint-with-oxlint/internal/read-oxlint-json-report.ts";
-import { UnusedExport } from "../../src/lib/tasks/lib/place-exports-in-the-narrowest-directory/internal/export-placement-errors.ts";
-import { DisableDirective } from "../../src/lib/tasks/lib/refuse-disable-directives/internal/disable-directive-errors.ts";
-import { typeCheckReport } from "../../src/lib/tasks/lib/type-check-with-bun-check/internal/read-bun-check-output.ts";
-import { formattedError, printableError } from "../../src/shared/format-reported-failures.ts";
-import { recordedGrantsOf } from "../../src/shared/record-and-grant-permissions-by-path.ts";
-import { failureAsValue } from "../shared/failure-as-value.ts";
+import {
+  checkOutput,
+  checkOutputWithTranscript,
+  STRICT_COMPILER_OPTIONS,
+} from "../shared/check-output.ts";
+import {
+  makeProject,
+  stagedCheckModule,
+  theCheckCommand,
+  writtenFiles,
+} from "../shared/checked-project.ts";
 
-const taggedViolations = Arrays.map(flow(printableError, formattedError));
+const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
-const isTaggedErrorFactory = (callee: Expression) =>
-  callee.type === "CallExpression" &&
-  callee.callee.type === "MemberExpression" &&
-  callee.callee.object.type === "Identifier" &&
-  callee.callee.object.name === "Schema" &&
-  callee.callee.property.type === "Identifier" &&
-  callee.callee.property.name === "TaggedError";
+const PROGRAM_MODE = 0o755;
 
-const declaredErrorTagsOf = (file: string, text: string) => {
-  const { program, errors } = parseSync(file, text);
-  expect({ file, parseErrors: errors.map(({ message }) => message) }).toEqual({
-    file,
-    parseErrors: [],
-  });
-  return program.body.flatMap((statement) => {
-    if (statement.type !== "ExportNamedDeclaration") {
-      return [];
-    }
-    if (statement.declaration?.type !== "ClassDeclaration") {
-      return [];
-    }
-    const { id, superClass } = statement.declaration;
-    const isTaggedErrorClass =
-      id !== null &&
-      superClass?.type === "CallExpression" &&
-      isTaggedErrorFactory(superClass.callee);
-    return isTaggedErrorClass ? [id.name] : [];
-  });
-};
+export const printsLayoutAndMalformedGrantTags = Task.make({
+  name: "Check prints a misnamed file and malformed grant paths with their locations, tags and exact messages",
+  run: Effect.gen(function* () {
+    const output = yield* checkOutput({
+      selectors: ["layout", "lint-config"],
+      groupDiagnosticsByTask: true,
+      files: {
+        "BadName.ts": "export const VALUE = 1;\n",
+        "oxlint.config.ts": String.raw`import { lintConfig } from "@sshkeda/check";
 
-export const everyRuleMessageStatesOneFact = Task.make({
-  name: "every lint rule ID starts with no-, and every rule message is one line without a final period",
-  run: Effect.sync(() => {
-    const messages = Object.entries(plugin.rules).flatMap(([rule, definition]) =>
-      Object.entries(definition.meta?.messages ?? {}).map(([messageId, message]) => ({
-        id: `${rule}/${messageId}`,
-        message,
-      })),
-    );
-    expect(messages.length).toBeGreaterThan(0);
-    expect(
-      messages
-        .filter(({ message }) => message.includes("\n") || message.endsWith("."))
-        .map(({ id }) => id),
-    ).toEqual([]);
-    expect(Object.keys(plugin.rules).filter((rule) => !rule.startsWith("no-"))).toEqual([]);
+export default lintConfig({
+  "src\\main.ts": { permissions: ["readsConfig"] },
+  "./main.ts": { permissions: ["readsConfig"] },
+  "src/../main.ts": { permissions: ["readsConfig"] },
+});
+`,
+      },
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "check.ts": "failed",
+        layout: "failed",
+        "lint-config": "failed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [layout] BadName.ts: NotKebabCase: BadName.ts is not kebab-case",
+        "error: [layout] BadName.ts: MisplacedAtPackageRoot: is code at the package root",
+        String.raw`error: [lint-config] oxlint.config.ts: MalformedGrant: "src\main.ts": uses backslashes`,
+        'error: [lint-config] oxlint.config.ts: MalformedGrant: "./main.ts": is not a normalized path',
+        'error: [lint-config] oxlint.config.ts: MalformedGrant: "src/../main.ts": has a .. segment',
+      ],
+    });
   }),
 });
 
-export const everyErrorTagIsConstructedInSource = Task.make({
-  name: "every error and violation tag declared in an errors file is constructed with new <Tag>( somewhere else in src, so grepping a printed tag finds the code that raised it",
+export const printsLintViolationsInFileLineAndColumnOrder = Task.make({
+  name: "Check prints lint findings in file, line and column order with one message per finding and no upstream help",
+  run: Effect.gen(function* () {
+    const { printed, ...output } = yield* checkOutputWithTranscript({
+      selectors: ["oxlint", "directives", "checker-queries"],
+      groupDiagnosticsByTask: true,
+      files: {
+        "package.json":
+          '{ "name": "checked", "type": "module", "exports": { "./a": "./a.ts", "./b": "./b.ts", "./cli": "./cli.ts" } }\n',
+        "a.ts": `export const inspect = (value: any) => value == 1;
+
+export const log = () => console.log("hello");
+export const load = () => import("./b.ts");
+`,
+        "b.ts": "export const VALUE = 1;\n",
+        "cli.ts":
+          "export const MAIN = 1;\n\n\n// @ts-expect-error\nexport const BROKEN: number = 'wrong';\n",
+        "unused.ts": "export const UNUSED = 1;\n",
+      },
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "check.ts": "failed",
+        "checker-queries": "failed",
+        directives: "failed",
+        "lint-config": "passed",
+        oxlint: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] unused.ts:1: export-placement UnusedExport: export UNUSED is used by nothing",
+        "error: [directives] cli.ts:4: DisableDirective: has disable directive @ts-expect-error",
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] a.ts:1:32: typescript(no-explicit-any): Unexpected `any`. Specify a different type.",
+        "error: [oxlint] a.ts:1:46: eslint(eqeqeq): Expected === and instead saw ==",
+        "error: [oxlint] a.ts:3:26: eslint(no-console): Unexpected console statement.",
+        "error: [oxlint] a.ts:3:26: typescript(no-confusing-void-expression): Returning a void expression from an arrow function shorthand is forbidden.",
+        "error: [oxlint] a.ts:4:27: sshkeda(no-dynamic-import): dynamic import() is banned",
+      ],
+    });
+    expect(printed).not.toContain("Delete this console statement");
+    expect(printed).not.toContain("Prefer === operator");
+  }),
+});
+
+export const printsBunCheckProtocolDiagnostics = Task.make({
+  name: "Check prints Bun diagnostics with locations, location-less continuations and an unrecognized output line",
   run: Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const sourceDirectory = yield* path.fromFileUrl(new URL("../../src/", import.meta.url));
-    const sourceFiles = (yield* fileSystem.glob("**/*.ts", { root: sourceDirectory })).map((file) =>
-      path.join(sourceDirectory, file),
-    );
-    const files = yield* Effect.forEach(sourceFiles, (file) =>
-      fileSystem
-        .readFileString(file)
-        .pipe(Effect.map((text) => ({ text, tags: declaredErrorTagsOf(file, text) }))),
-    );
-    const tags = files.flatMap((file) => file.tags);
-    const sources = files.filter((file) => file.tags.length === 0).map((file) => file.text);
-    expect(tags.filter((tag) => !sources.some((source) => source.includes(`new ${tag}(`)))).toEqual(
-      [],
-    );
-  }),
-});
-
-export const violationsCarryEveryPrintedField = Task.make({
-  name: "a violation becomes a printable error with the user's location, its tag and its message",
-  run: Effect.sync(() => {
-    const [misnamedFile] = pathViolations("BadName.ts");
-    expect(misnamedFile === undefined ? undefined : printableError(misnamedFile)).toEqual({
-      tag: "NotKebabCase",
-      location: "BadName.ts",
-      message: "BadName.ts is not kebab-case",
+    const { directory, taskStateDirectory } = yield* makeProject(STRICT_COMPILER_OPTIONS, {
+      ".gitignore": "node_modules\n",
+      "index.ts": "export const MAIN = 1;\n",
     });
-    const recorded = recordedGrantsOf({ "src\\main.ts": { allow: ["readsConfig"] } });
-    const [backslashes] = "violations" in recorded ? recorded.violations : [];
-    expect(backslashes === undefined ? undefined : printableError(backslashes)).toEqual({
-      tag: "MalformedGrant",
-      location: "oxlint.config.ts",
-      message: '"src\\main.ts": uses backslashes',
-    });
-    const unnormalized = recordedGrantsOf({ "./main.ts": { allow: ["readsConfig"] } });
-    const [dotSegment] = "violations" in unnormalized ? unnormalized.violations : [];
-    expect(dotSegment === undefined ? undefined : printableError(dotSegment)).toEqual({
-      tag: "MalformedGrant",
-      location: "oxlint.config.ts",
-      message: '"./main.ts": is not a normalized path',
-    });
-  }),
-});
-
-const DYNAMIC_IMPORT_REPORT = `{ "diagnostics": [{"message": "import() is banned","code": "sshkeda(no-dynamic-import)","severity": "error","filename": "src/load.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 3,"column": 7}}]}] }`;
-
-const UPSTREAM_HELP_REPORT = `{ "diagnostics": [{"message": "Unexpected any. Specify a different type.","code": "typescript(no-explicit-any)","severity": "error","help": "Use unknown instead.","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 1,"column": 1}}]},
-{"message": "Unexpected console statement.","code": "eslint(no-console)","severity": "error","help": "Delete this console statement.","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 2,"column": 1}}]},
-{"message": "Expected === and instead saw ==","code": "eslint(eqeqeq)","severity": "error","help": "Prefer === operator","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 3,"column": 1}}]}] }`;
-
-export const upstreamHelpIsNeverPrinted = Task.make({
-  name: "oxlint's own help is dropped from every violation, so each prints only its message",
-  run: Effect.gen(function* () {
-    expect(
-      (yield* oxlintReport("oxlint", UPSTREAM_HELP_REPORT)).violations.map(formattedError),
-    ).toEqual([
-      "src/a.ts:1:1: error typescript(no-explicit-any): Unexpected any. Specify a different type.",
-      "src/a.ts:2:1: error eslint(no-console): Unexpected console statement.",
-      "src/a.ts:3:1: error eslint(eqeqeq): Expected === and instead saw ==",
-    ]);
-  }),
-});
-
-const UNORDERED_REPORT = `{ "diagnostics": [{"message": "comment in code","code": "sshkeda(no-comments)","severity": "error","filename": "src/b.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 1,"column": 1}}]},
-{"message": "Unexpected console statement.","code": "eslint(no-console)","severity": "error","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 10,"column": 1}}]},
-{"message": "Unexpected any. Specify a different type.","code": "typescript(no-explicit-any)","severity": "error","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 2,"column": 9}}]},
-{"message": "comment in code","code": "sshkeda(no-comments)","severity": "error","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 2,"column": 3}}]}] }`;
-
-export const lintViolationsPrintInFileAndLineOrder = Task.make({
-  name: "oxlint lints files on many threads, so its violations print sorted by file, line and column, the same on every run",
-  run: Effect.gen(function* () {
-    expect(
-      (yield* oxlintReport("oxlint", UNORDERED_REPORT)).violations.map(formattedError),
-    ).toEqual([
-      "src/a.ts:2:3: error sshkeda(no-comments): comment in code",
-      "src/a.ts:2:9: error typescript(no-explicit-any): Unexpected any. Specify a different type.",
-      "src/a.ts:10:1: error eslint(no-console): Unexpected console statement.",
-      "src/b.ts:1:1: error sshkeda(no-comments): comment in code",
-    ]);
-  }),
-});
-
-export const violationsPrintOnlyTheirMessage = Task.make({
-  name: "a lint rule or a check violation becomes a printable error with its tag, location and message, and prints one message line",
-  run: Effect.gen(function* () {
-    const linted = (yield* oxlintReport("oxlint", DYNAMIC_IMPORT_REPORT)).violations;
-    expect(linted).toEqual([
-      {
-        tag: "sshkeda(no-dynamic-import)",
-        location: "src/load.ts:3:7",
-        message: "import() is banned",
+    const tools = path.join(directory, "node_modules", "fixture-binaries");
+    const fakeBun = path.join(tools, "bun");
+    yield* fileSystem.makeDirectory(tools);
+    const unknownLine = "  1  index.ts:2";
+    const quotedBun = yield* encodeJson(process.execPath);
+    const writeReport = (report: string) =>
+      fileSystem.writeFileString(
+        fakeBun,
+        `#!/bin/sh
+if [ "$1" = check ]; then
+  cat <<'REPORT'
+${report}
+REPORT
+  exit 1
+fi
+exec ${quotedBun} "$@"
+`,
+      );
+    const command = `PATH=${yield* encodeJson(tools)}:"$PATH" ${yield* theCheckCommand}`;
+    const run = () =>
+      checkOutput({ directory, taskStateDirectory, command, selectors: ["type-check"] });
+    const result = {
+      status: 1,
+      tasks: {
+        "start-directory": "passed",
+        "type-check": "failed",
+        "typescript-config": "passed",
       },
-    ]);
-    expect(linted.map((violation) => formattedError(violation))).toEqual([
-      "src/load.ts:3:7: error sshkeda(no-dynamic-import): import() is banned",
-    ]);
-    const unused = printableError(new UnusedExport({ location: "src/a.ts:1", exportName: "a" }));
-    expect(unused).toEqual({
-      tag: "UnusedExport",
-      location: "src/a.ts:1",
-      message: "export a is used by nothing",
-    });
-    expect(formattedError(unused)).toBe(
-      "src/a.ts:1: error UnusedExport: export a is used by nothing",
-    );
-  }),
-});
-
-export const parentSegmentsAreReportedWithoutClaimingTheyLeave = Task.make({
-  name: "a grant path with a .. segment that stays inside the repository is reported as having the segment, not as leaving",
-  run: Effect.sync(() => {
-    const recorded = recordedGrantsOf({ "src/../main.ts": { allow: ["readsConfig"] } });
-    expect(taggedViolations("violations" in recorded ? recorded.violations : [])).toEqual([
-      'oxlint.config.ts: error MalformedGrant: "src/../main.ts": has a .. segment',
-    ]);
-  }),
-});
-
-const BUN_CHECK_STANDARD_OUTPUT = `index.ts(2,30): error TS2591: Cannot find name 'node:fs'.
+    } as const;
+    const diagnostics = [
+      "error: [type-check] index.ts:2:30: TS2591: Cannot find name 'node:fs'.",
+      "error: [type-check] TS6053: File '/tmp/tcv/nope.ts' not found.",
+      "error: [type-check] The file is in the program because:",
+      "error: [type-check] Part of 'files' list in tsconfig.json",
+      "error: [type-check] tsconfig.json:1:40: TS5023: Unknown compiler option 'bogus'.",
+    ];
+    const exit = "error: [type-check] ToolExited: bun exited with code 1";
+    const validReport = `index.ts(2,30): error TS2591: Cannot find name 'node:fs'.
 error TS6053: File '/tmp/tcv/nope.ts' not found.
   The file is in the program because:
     Part of 'files' list in tsconfig.json
-tsconfig.json(1,40): error TS5023: Unknown compiler option 'bogus'.
-`;
-
-export const typeCheckOutputMapsToViolations = Task.make({
-  name: "bun check's stdout maps located and location-less diagnostics with their continuation lines, and any other line is TypeCheckLineUnrecognized",
-  run: Effect.sync(() => {
-    expect(typeCheckReport(BUN_CHECK_STANDARD_OUTPUT, false).violations).toEqual([
-      { tag: "TS2591", location: "index.ts:2:30", message: "Cannot find name 'node:fs'." },
-      {
-        tag: "TS6053",
-        message:
-          "File '/tmp/tcv/nope.ts' not found.\nThe file is in the program because:\nPart of 'files' list in tsconfig.json",
-      },
-      {
-        tag: "TS5023",
-        location: "tsconfig.json:1:40",
-        message: "Unknown compiler option 'bogus'.",
-      },
-    ]);
-    expect(
-      typeCheckReport(
-        "  1  index.ts:2\nindex.ts(2,30): error TS2591: Cannot find name 'node:fs'.\n",
-        false,
-      ).violations,
-    ).toEqual([
-      {
-        tag: "TypeCheckLineUnrecognized",
-        message:
-          "type-check printed a line that is not a diagnostic or its continuation:   1  index.ts:2",
-      },
-      { tag: "TS2591", location: "index.ts:2:30", message: "Cannot find name 'node:fs'." },
-    ]);
-  }),
-});
-
-const OXLINT_SYNTAX_ERROR_REPORT = `{ "diagnostics": [{"message": "Unexpected token","severity": "error","filename": "bad.ts","labels": [{"span": {"offset": 17,"length": 1,"line": 1,"column": 18}}]},
-{"message": "Unsafe assignment of an error typed value.","code": "typescript(no-unsafe-assignment)","severity": "error","filename": "bad.ts","labels": [{"label": "Assigned value has type \`error\`.","span": {"offset": 17,"length": 4294967295,"line": null,"column": null}},{"label": "Target is inferred as \`error\`.","span": {"offset": 13,"length": 1,"line": 1,"column": 14}}]},
-{"message": "Unused oxlint-disable directive (no problems were reported).","severity": "warning","filename": "bad.ts","labels": [{"span": {"offset": 20,"length": 38,"line": 2,"column": 1}}]}],
-  "number_of_files": 1, "number_of_rules": 224, "threads_count": 14, "start_time": 0.2 }`;
-
-export const oxlintReportsMapFieldByField = Task.make({
-  name: "an oxlint report with a code-less parse error, a null label line and a warning maps field by field, and a plain-text report is ToolReportUndecodable with its text",
-  run: Effect.gen(function* () {
-    expect(yield* oxlintReport("oxlint", OXLINT_SYNTAX_ERROR_REPORT)).toEqual({
-      violations: [
-        {
-          tag: "typescript(no-unsafe-assignment)",
-          location: "bad.ts:1:14",
-          message: "Unsafe assignment of an error typed value.",
-        },
-        { tag: "oxlint", location: "bad.ts:1:18", message: "Unexpected token" },
+tsconfig.json(1,40): error TS5023: Unknown compiler option 'bogus'.`;
+    yield* writeReport(validReport);
+    yield* fileSystem.chmod(fakeBun, PROGRAM_MODE);
+    expect(yield* run()).toEqual({ ...result, diagnostics: [exit, ...diagnostics] });
+    yield* writeReport(`${unknownLine}
+${validReport}`);
+    expect(yield* run()).toEqual({
+      ...result,
+      diagnostics: [
+        exit,
+        `error: [type-check] TypeCheckLineUnrecognized: type-check printed a line that is not a diagnostic or its continuation: ${unknownLine}`,
+        ...diagnostics,
       ],
-      notes: ["oxlint also reported 1 warning, which this printer cannot show as warnings"],
     });
-    const undecodable = yield* oxlintReport(
-      "oxlint",
-      "error: Cannot use the configuration file oxlint.config.ts:\nFailed to load JS plugin: nope\n",
-    ).pipe(failureAsValue);
-    expect(undecodable._tag).toBe("ToolReportUndecodable");
-    expect(undecodable.message).toContain("Failed to load JS plugin: nope");
-    expect(yield* effectViolationsReport("effect-tsgo", "")).toEqual({
-      violations: [],
-      notes: [],
-    });
-  }),
+  }).pipe(Effect.scoped),
 });
 
-export const disableDirectivesPrintTheirDirective = Task.make({
-  name: "a disable directive becomes a printable error at its line that names the directive",
-  run: Effect.sync(() => {
-    expect(
-      printableError(
-        new DisableDirective({ file: "src/cli.ts", line: 4, directive: "@ts-expect-error" }),
-      ),
-    ).toEqual({
-      tag: "DisableDirective",
-      location: "src/cli.ts:4",
-      message: "has disable directive @ts-expect-error",
+const OXLINT_REPORT = `{ "diagnostics": [
+{"message": "import() is banned","code": "sshkeda(no-dynamic-import)","severity": "error","filename": "src/load.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 3,"column": 7}}]},
+{"message": "Unexpected any. Specify a different type.","code": "typescript(no-explicit-any)","severity": "error","help": "Use unknown instead.","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 1,"column": 1}}]},
+{"message": "Unexpected console statement.","code": "eslint(no-console)","severity": "error","help": "Delete this console statement.","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 2,"column": 1}}]},
+{"message": "Expected === and instead saw ==","code": "eslint(eqeqeq)","severity": "error","help": "Prefer === operator","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 3,"column": 1}}]},
+{"message": "comment in code","code": "sshkeda(no-comments)","severity": "error","filename": "src/b.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 1,"column": 1}}]},
+{"message": "Unexpected console statement.","code": "eslint(no-console)","severity": "error","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 10,"column": 1}}]},
+{"message": "Unexpected any. Specify a different type.","code": "typescript(no-explicit-any)","severity": "error","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 2,"column": 9}}]},
+{"message": "comment in code","code": "sshkeda(no-comments)","severity": "error","filename": "src/a.ts","labels": [{"span": {"offset": 0,"length": 1,"line": 2,"column": 3}}]},
+{"message": "Unexpected token","severity": "error","filename": "bad.ts","labels": [{"span": {"offset": 17,"length": 1,"line": 1,"column": 18}}]},
+{"message": "Unsafe assignment of an error typed value.","code": "typescript(no-unsafe-assignment)","severity": "error","filename": "bad.ts","labels": [{"label": "Assigned value has type \`error\`.","span": {"offset": 17,"length": 4294967295,"line": null,"column": null}},{"label": "Target is inferred as \`error\`.","span": {"offset": 13,"length": 1,"line": 1,"column": 14}}]},
+{"message": "Unused oxlint-disable directive (no problems were reported).","severity": "warning","filename": "bad.ts","labels": [{"span": {"offset": 20,"length": 38,"line": 2,"column": 1}}]}
+] }`;
+
+export const printsOxlintAndEffectToolProtocolReports = Task.make({
+  name: "Check prints ordered Oxlint reports, suppresses help and renders a plain-text error, and handles empty Effect output",
+  run: Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { directory, taskStateDirectory } = yield* makeProject(STRICT_COMPILER_OPTIONS, {
+      ".gitignore": "node_modules\n",
+      "index.ts": "export const MAIN = 1;\n",
     });
-  }),
-});
-
-const LARGE_OUTPUT_DIAGNOSTICS = 50_000;
-
-export const largeTypeCheckOutputIsReadInOnePass = Task.make({
-  name: "100,000 lines of bun check output, each diagnostic followed by a continuation line, become one violation per diagnostic",
-  run: Effect.sync(() => {
-    const output = Array.from(
-      { length: LARGE_OUTPUT_DIAGNOSTICS },
-      (_entry, index) =>
-        `src/file-${index}.ts(1,1): error TS2322: Type mismatch.\n  continued detail`,
-    ).join("\n");
-    const { violations } = typeCheckReport(output, false);
-    expect(violations.length).toBe(LARGE_OUTPUT_DIAGNOSTICS);
-    expect(violations.at(-1)?.message).toBe("Type mismatch.\ncontinued detail");
-  }),
+    const installation = path.join(directory, "node_modules", "check-with-fixture-tools");
+    const staged = yield* path.fromFileUrl(stagedCheckModule(new URL("../../", import.meta.url)));
+    yield* fileSystem.copy(staged, installation);
+    const tools = path.join(installation, "node_modules");
+    const lintTool = path.join(tools, "oxlint", "cli.js");
+    yield* writtenFiles(tools, {
+      "oxlint/package.json": '{ "name": "oxlint", "type": "module", "bin": "cli.js" }',
+      "oxlint/cli.js": `console.log(${yield* encodeJson(OXLINT_REPORT)}); process.exit(1);\n`,
+      "@effect/tsgo/package.json":
+        '{ "name": "@effect/tsgo", "type": "module", "bin": { "effect-tsgo": "cli.js" } }',
+      "@effect/tsgo/cli.js": "process.exit(1);\n",
+    });
+    const command = `bun ${yield* encodeJson(path.join(installation, "scripts/check.ts"))}`;
+    const { printed, ...reported } = yield* checkOutputWithTranscript({
+      directory,
+      taskStateDirectory,
+      command,
+      selectors: ["oxlint", "effect-tsgo"],
+      groupDiagnosticsByTask: true,
+    });
+    expect(reported).toEqual({
+      status: 1,
+      tasks: {
+        "check.ts": "failed",
+        "effect-tsgo": "failed",
+        "lint-config": "passed",
+        oxlint: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [
+        "error: [effect-tsgo] ToolExited: effect-tsgo exited with code 1",
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] oxlint also reported 1 warning, which this printer cannot show as warnings",
+        "error: [oxlint] bad.ts:1:14: typescript(no-unsafe-assignment): Unsafe assignment of an error typed value.",
+        "error: [oxlint] bad.ts:1:18: oxlint: Unexpected token",
+        "error: [oxlint] src/a.ts:1:1: typescript(no-explicit-any): Unexpected any. Specify a different type.",
+        "error: [oxlint] src/a.ts:2:1: eslint(no-console): Unexpected console statement.",
+        "error: [oxlint] src/a.ts:2:3: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/a.ts:2:9: typescript(no-explicit-any): Unexpected any. Specify a different type.",
+        "error: [oxlint] src/a.ts:3:1: eslint(eqeqeq): Expected === and instead saw ==",
+        "error: [oxlint] src/a.ts:10:1: eslint(no-console): Unexpected console statement.",
+        "error: [oxlint] src/b.ts:1:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/load.ts:3:7: sshkeda(no-dynamic-import): import() is banned",
+      ],
+    });
+    expect(printed).not.toContain("Use unknown instead.");
+    expect(printed).not.toContain("Delete this console statement.");
+    expect(printed).not.toContain("Prefer === operator");
+    const configurationError =
+      "error: Cannot use the configuration file oxlint.config.ts:\nFailed to load JS plugin: nope";
+    yield* fileSystem.writeFileString(
+      lintTool,
+      `console.log(${yield* encodeJson(configurationError)}); process.exit(1);\n`,
+    );
+    const unreadable = yield* checkOutput({
+      directory,
+      taskStateDirectory,
+      command,
+      selectors: ["oxlint"],
+    });
+    expect(unreadable).toEqual({
+      status: 1,
+      tasks: {
+        "lint-config": "passed",
+        oxlint: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [
+        "error: [oxlint] ToolReportUndecodable: oxlint printed a report that does not decode: Expected a valid JSON string",
+        "error: [oxlint] error: Cannot use the configuration file oxlint.config.ts:",
+        "error: [oxlint] Failed to load JS plugin: nope",
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+      ],
+    });
+  }).pipe(Effect.scoped),
 });

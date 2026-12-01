@@ -1,6 +1,6 @@
 import { defineRule } from "@oxlint/plugins";
 
-import { GLOBAL_RULES } from "../shared/lint-rule-messages-and-patterns.ts";
+import type { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   isGlobalReference,
   isMemberExpressionObject,
@@ -8,13 +8,10 @@ import {
   isShorthandKey,
 } from "./resolve-what-an-expression-imports.ts";
 
-export const globalRule = (ruleName: keyof typeof GLOBAL_RULES) => {
-  const restrictedGlobals: ReadonlySet<string> = new Set(GLOBAL_RULES[ruleName].globals);
+export const globalRule = (rule: (typeof RULE_REGISTRY.globals)[number]) => {
+  const restrictedGlobals: ReadonlySet<string> = new Set(rule.globals);
   return defineRule({
-    meta: {
-      type: "problem",
-      messages: { global: "global {{name}} is used" },
-    },
+    meta: rule.meta,
     create(context) {
       return {
         Identifier(node) {

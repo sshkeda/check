@@ -2,10 +2,19 @@ import { Visitor } from "oxc-parser";
 import type {
   Argument,
   Expression,
+  ImportName,
   ObjectExpression,
   ParseResult,
   TSImportTypeQualifier,
+  Span,
 } from "oxc-parser";
+
+import type { MODULE_REQUEST_KINDS } from "../../../shared/module-request-syntax.ts";
+import {
+  URL_CONSTRUCTOR,
+  isImportMetaUrl,
+  literalSpecifierOf,
+} from "../../../shared/module-request-syntax.ts";
 
 const REQUIRE = "require";
 const CREATE_REQUIRE = "createRequire";
@@ -14,58 +23,13 @@ const BUN_GLOBAL = "Bun";
 const BUILD = "build";
 const ENTRYPOINTS = "entrypoints";
 const WORKER_CONSTRUCTORS = new Set(["Worker", "SharedWorker"]);
-const MODULE_URL_PROPERTY = "url";
 const PRELOAD_OPTION = "preload";
 const FILE_URL_TO_PATH = "fileURLToPath";
 const URL_PATH_PROPERTIES = new Set(["pathname", "href"]);
-const URL_CONSTRUCTOR = "URL";
-const IMPORT = "import";
-const MODULE_DIRECTORY_PROPERTIES = new Set(["dir", "dirname"]);
-const ADDITION = "+";
 const URL_QUERY_OR_FRAGMENT = /[?#][\s\S]*$/u;
 const QUERY = /\?[\s\S]*$/u;
 
 export const withoutQuery = (specifier: string) => specifier.replace(QUERY, "");
-
-export const MODULE_REQUEST_KINDS = [
-  "static",
-  "dynamic",
-  "require",
-  "type",
-  "resolve",
-  "url",
-  "launch",
-  "build",
-] as const;
-
-export const URL_REQUESTS = new Set<(typeof MODULE_REQUEST_KINDS)[number]>([
-  "resolve",
-  "url",
-  "launch",
-]);
-
-export const literalSpecifierOf = (node: Expression | null | undefined): string | undefined => {
-  const literalValue = node?.type === "Literal" ? node.value : undefined;
-  if (typeof literalValue === "string") {
-    return literalValue;
-  }
-  const isTemplateWithoutExpressions =
-    node?.type === "TemplateLiteral" && node.expressions.length === 0;
-  const cooked = isTemplateWithoutExpressions ? node.quasis[0]?.value.cooked : undefined;
-  return typeof cooked === "string" ? cooked : undefined;
-};
-
-const importMetaPropertyOf = (node: Argument | Expression | null | undefined) => {
-  const readsImportMetaProperty =
-    node?.type === "MemberExpression" &&
-    !node.computed &&
-    node.object.type === "MetaProperty" &&
-    node.object.meta.name === IMPORT;
-  return readsImportMetaProperty ? node.property.name : undefined;
-};
-
-const isImportMetaUrl = (node: Argument | Expression | null | undefined) =>
-  importMetaPropertyOf(node) === MODULE_URL_PROPERTY;
 
 const calleeName = (callee: Expression) => {
   if (callee.type === "Identifier") {
@@ -116,29 +80,63 @@ const urlConstructionOf = (node: Expression): number | undefined => {
 const firstNameOf = (qualifier: TSImportTypeQualifier): string =>
   qualifier.type === "Identifier" ? qualifier.name : firstNameOf(qualifier.left);
 
-const staticRequestsIn = (
-  parsed: ParseResult,
-): {
-  readonly specifier: string;
-  readonly start: number;
-  readonly kind: (typeof MODULE_REQUEST_KINDS)[number];
-  readonly namedExport?: string;
-}[] => [
-  ...parsed.module.staticImports.map((declaration) => ({
-    specifier: withoutQuery(declaration.moduleRequest.value),
-    start: declaration.moduleRequest.start,
-    kind: "static" as const,
-  })),
-  ...parsed.module.staticExports.flatMap((declaration) =>
-    declaration.entries.flatMap((entry) =>
-      entry.moduleRequest === null
+export const EVERY_EXPORT = "*";
+export const DEFAULT_EXPORT = "default";
+
+const importedNameOf = ({ kind, name }: ImportName) => {
+  if (kind === "Default") {
+    return DEFAULT_EXPORT;
+  }
+  return kind === "Name" ? (name ?? DEFAULT_EXPORT) : EVERY_EXPORT;
+};
+
+const requestOf = (
+  specifier: string,
+  { start, end }: Span,
+  kind: (typeof MODULE_REQUEST_KINDS)[number],
+  names: readonly string[],
+  typeOnly = kind === "type",
+  locationStart = start,
+) => {
+  const hasUrlFragment = kind === "url" || kind === "launch";
+  return {
+    specifier: hasUrlFragment
+      ? specifier.replace(URL_QUERY_OR_FRAGMENT, "")
+      : withoutQuery(specifier),
+    start,
+    end,
+    locationStart,
+    kind,
+    names,
+    typeOnly,
+    base: kind === "build" ? "package" : "source",
+  } as const;
+};
+
+const staticRequestsIn = (parsed: ParseResult) => [
+  ...parsed.module.staticImports.map(({ moduleRequest, start, entries }) =>
+    requestOf(
+      moduleRequest.value,
+      moduleRequest,
+      "static",
+      entries.map((entry) => importedNameOf(entry.importName)),
+      entries.length > 0 && entries.every((entry) => entry.isType),
+      start,
+    ),
+  ),
+  ...parsed.module.staticExports.flatMap(({ entries }) =>
+    entries.flatMap(({ moduleRequest, start, importName, isType }) =>
+      moduleRequest === null
         ? []
         : [
-            {
-              specifier: withoutQuery(entry.moduleRequest.value),
-              start: entry.moduleRequest.start,
-              kind: "static" as const,
-            },
+            requestOf(
+              moduleRequest.value,
+              moduleRequest,
+              "static",
+              [importName.kind === "Name" ? (importName.name ?? DEFAULT_EXPORT) : EVERY_EXPORT],
+              isType,
+              start,
+            ),
           ],
     ),
   ),
@@ -148,19 +146,13 @@ export const moduleRequestsIn = (parsed: ParseResult) => {
   const requests = staticRequestsIn(parsed);
   const reportedByNoRequireImports = new Set<number>();
   const add = (
-    node: Parameters<typeof literalSpecifierOf>[0],
-    start: number,
+    node: Expression,
     kind: (typeof requests)[number]["kind"],
-    named: { readonly namedExport?: string } = {},
+    names: readonly string[] = [EVERY_EXPORT],
   ) => {
     const specifier = literalSpecifierOf(node);
     if (specifier !== undefined) {
-      requests.push({
-        specifier: withoutQuery(specifier),
-        start: node?.start ?? start,
-        kind,
-        ...named,
-      });
+      requests.push(requestOf(specifier, node, kind, names));
     }
   };
   const createdRequires = new Set<string>();
@@ -255,7 +247,7 @@ export const moduleRequestsIn = (parsed: ParseResult) => {
   }).visit(parsed.program);
   new Visitor({
     ImportExpression(node) {
-      add(node.source, node.start, "dynamic");
+      add(node.source, "dynamic");
     },
     CallExpression(node) {
       const [first] = node.arguments;
@@ -283,7 +275,7 @@ export const moduleRequestsIn = (parsed: ParseResult) => {
                 element.type !== "SpreadElement" &&
                 urlConstructionOf(element) === undefined;
               if (isEntrypointNotBuiltFromModuleUrl) {
-                add(element, element.start, "build");
+                add(element, "build");
               }
             }
           }
@@ -306,9 +298,9 @@ export const moduleRequestsIn = (parsed: ParseResult) => {
         reportedByNoRequireImports.add(first.start);
       }
       if (callsRequire) {
-        add(first, node.start, "require");
+        add(first, "require");
       } else if (callsImportMetaResolve) {
-        add(first, node.start, "resolve");
+        add(first, "resolve");
       }
     },
     NewExpression(node) {
@@ -320,163 +312,22 @@ export const moduleRequestsIn = (parsed: ParseResult) => {
         first.type !== "SpreadElement" &&
         isImportMetaUrl(second);
       if (isUrlRelativeToModule) {
-        const url = literalSpecifierOf(first);
-        if (url !== undefined) {
-          requests.push({
-            specifier: url.replace(URL_QUERY_OR_FRAGMENT, ""),
-            start: first.start,
-            kind: launched.has(node.start) ? "launch" : "url",
-          });
+        if (launched.has(node.start)) {
+          add(first, "launch", []);
+        } else {
+          add(first, "url");
         }
       }
     },
     TSImportType(node) {
-      add(
-        node.source,
-        node.start,
-        "type",
-        node.qualifier === null ? {} : { namedExport: firstNameOf(node.qualifier) },
-      );
+      add(node.source, "type", [
+        node.qualifier === null ? EVERY_EXPORT : firstNameOf(node.qualifier),
+      ]);
     },
     TSExternalModuleReference(node) {
       reportedByNoRequireImports.add(node.expression.start);
-      add(node.expression, node.start, "require");
+      add(node.expression, "require");
     },
   }).visit(parsed.program);
   return { requests, reportedByNoRequireImports };
-};
-
-export const MODULE_URL_USAGES = ["stored", "computed", "base", "other"] as const;
-
-const UNNAMED_FUNCTION = "a function";
-
-const calleeTextOf = (callee: Expression) => {
-  if (callee.type === "Identifier") {
-    return callee.name;
-  }
-  const isStaticMemberCallee = callee.type === "MemberExpression" && !callee.computed;
-  if (isStaticMemberCallee) {
-    return callee.object.type === "Identifier"
-      ? `${callee.object.name}.${callee.property.name}`
-      : callee.property.name;
-  }
-  return UNNAMED_FUNCTION;
-};
-
-const stored = (start: number) => ({ start, usage: "stored" as const });
-
-const passedTo = (callee: Expression) => (start: number) => ({
-  start,
-  callee: calleeTextOf(callee),
-});
-
-const within = (starts: readonly number[], range: { start: number; end: number }) =>
-  starts.some((start) => range.start <= start && start < range.end);
-
-export const moduleUrlMisusesIn = (parsed: ParseResult) => {
-  const classified = new Map<
-    number,
-    | { readonly start: number; readonly callee: string }
-    | { readonly start: number; readonly usage: (typeof MODULE_URL_USAGES)[number] }
-  >();
-  const inline = new Set<number>();
-  const moduleUrls: number[] = [];
-  const importMetaStarts: number[] = [];
-  const derivedBases: {
-    readonly start: number;
-    readonly end: number;
-    readonly url: number;
-  }[] = [];
-  const directoryPaths: { readonly start: number; readonly property: string }[] = [];
-  const classify = (
-    node: Argument | Expression | null | undefined,
-    misuse: (start: number) => Parameters<typeof classified.set>[1],
-  ) => {
-    const isImportMetaUrlNode = node !== null && node !== undefined && isImportMetaUrl(node);
-    if (isImportMetaUrlNode) {
-      classified.set(node.start, misuse(node.start));
-    }
-  };
-  const directoryPath = (start: number, parts: readonly Expression[]) => {
-    const property = parts
-      .map((part) => importMetaPropertyOf(part))
-      .find((name) => name !== undefined && MODULE_DIRECTORY_PROPERTIES.has(name));
-    if (property !== undefined) {
-      directoryPaths.push({ start, property });
-    }
-  };
-  new Visitor({
-    MetaProperty(node) {
-      if (node.meta.name === IMPORT) {
-        importMetaStarts.push(node.start);
-      }
-    },
-    MemberExpression(node) {
-      if (isImportMetaUrl(node)) {
-        moduleUrls.push(node.start);
-      }
-    },
-    VariableDeclarator(node) {
-      classify(node.init, stored);
-    },
-    AssignmentExpression(node) {
-      classify(node.right, stored);
-    },
-    Property(node) {
-      if (node.value.type === "MemberExpression") {
-        classify(node.value, stored);
-      }
-    },
-    CallExpression(node) {
-      for (const argument of node.arguments) {
-        classify(argument, passedTo(node.callee));
-      }
-    },
-    NewExpression(node) {
-      const [path, base] = node.arguments;
-      const isUrl = node.callee.type === "Identifier" && node.callee.name === URL_CONSTRUCTOR;
-      for (const argument of node.arguments) {
-        classify(argument, passedTo(node.callee));
-      }
-      const isUrlWithBase = isUrl && base !== undefined;
-      if (isUrlWithBase) {
-        if (isImportMetaUrl(base)) {
-          const hasLiteralPath =
-            path !== undefined &&
-            path.type !== "SpreadElement" &&
-            literalSpecifierOf(path) !== undefined;
-          if (hasLiteralPath) {
-            inline.add(base.start);
-          } else {
-            classify(base, (start) => ({ start, usage: "computed" }));
-          }
-        } else {
-          derivedBases.push({ start: base.start, end: base.end, url: node.start });
-        }
-      }
-    },
-    TemplateLiteral(node) {
-      directoryPath(node.start, node.expressions);
-    },
-    BinaryExpression(node) {
-      if (node.operator === ADDITION) {
-        directoryPath(node.start, [node.left, node.right]);
-      }
-    },
-  }).visit(parsed.program);
-  const misuses = moduleUrls
-    .filter((start) => !inline.has(start))
-    .map(
-      (start): Parameters<typeof classified.set>[1] =>
-        classified.get(start) ?? { start, usage: "other" },
-    );
-  const reported = [...misuses, ...directoryPaths].map(({ start }) => start);
-  for (const base of derivedBases) {
-    const isUnreportedBaseFromImportMeta =
-      within(importMetaStarts, base) && !within(reported, base);
-    if (isUnreportedBaseFromImportMeta) {
-      misuses.push({ start: base.url, usage: "base" });
-    }
-  }
-  return { misuses, directoryPaths };
 };

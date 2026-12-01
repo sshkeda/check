@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   importedExpression,
   isGlobalReference,
@@ -8,10 +9,10 @@ import {
   resolvedVariable,
 } from "./resolve-what-an-expression-imports.ts";
 
-const SCANNING_METHODS = new Set(["scan", "scanSync"]);
+const { bunGlobal, bunModule, globClass, patterns } = RULE_REGISTRY.globScan;
 
 const isBunNamespace = (node: ESTree.Node, sourceCode: SourceCode) => {
-  if (isGlobalReference(node, sourceCode, "Bun")) {
+  if (isGlobalReference(node, sourceCode, bunGlobal)) {
     return true;
   }
   const definition = resolvedVariable(node, sourceCode)?.defs[0]?.node;
@@ -19,16 +20,16 @@ const isBunNamespace = (node: ESTree.Node, sourceCode: SourceCode) => {
     (definition?.type === "ImportDefaultSpecifier" ||
       definition?.type === "ImportNamespaceSpecifier") &&
     definition.parent.type === "ImportDeclaration" &&
-    definition.parent.source.value === "bun"
+    definition.parent.source.value === bunModule
   );
 };
 
 const isGlobConstructor = (node: ESTree.Node, sourceCode: SourceCode): boolean => {
   if (node.type === "MemberExpression") {
-    return memberName(node) === "Glob" && isBunNamespace(node.object, sourceCode);
+    return memberName(node) === globClass && isBunNamespace(node.object, sourceCode);
   }
   const imported = importedExpression(node, sourceCode);
-  return imported?.module === "bun" && imported.members.join(".") === "Glob";
+  return imported?.module === bunModule && imported.members.join(".") === globClass;
 };
 
 const isGlobInstance = (
@@ -53,19 +54,14 @@ const isGlobInstance = (
 };
 
 export const noGlobScan = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      scan: "Bun.Glob {{method}} scans directories",
-    },
-  },
+  meta: RULE_REGISTRY.globScan.meta,
   create(context) {
     return {
       MemberExpression(node) {
         const method = memberName(node);
         const isScanOnGlobInstance =
           method !== undefined &&
-          SCANNING_METHODS.has(method) &&
+          patterns.SCANNING_METHODS.has(method) &&
           isGlobInstance(node.object, context.sourceCode);
         if (isScanOnGlobInstance) {
           context.report({ node, messageId: "scan", data: { method } });

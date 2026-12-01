@@ -1,14 +1,14 @@
 import { Task } from "@sshkeda/task";
 import { Effect, FileSystem, Option, Path, References } from "effect";
 
-import { enclosingDirectoriesOf } from "./classify-files-by-role.ts";
-import { PACKAGE_MANIFEST_FILE } from "./find-named-package-manifests.ts";
+import { PACKAGE_MANIFEST_FILE } from "../../../shared/config-file-names.ts";
+import { enclosingDirectoriesAmong } from "./classify-files-by-role.ts";
 import { isSymbolicLink } from "./find-symbolic-links.ts";
-import { namedPackageManifestAt } from "./read-named-package-manifests.ts";
+import { packageScopeManifestAt } from "./read-named-package-manifests.ts";
 
-const isNamedPackageDirectory = (directory: string) =>
+const isPackageDirectory = (directory: string) =>
   Path.Path.use((path) =>
-    namedPackageManifestAt(path.join(directory, PACKAGE_MANIFEST_FILE)).pipe(
+    packageScopeManifestAt(path.join(directory, PACKAGE_MANIFEST_FILE)).pipe(
       Effect.map(Option.isSome),
     ),
   );
@@ -20,8 +20,8 @@ export const nestedPackageDirectoriesAmong = (
   Effect.gen(function* () {
     const path = yield* Path.Path;
     const nestedPackageDirectories = yield* Effect.filter(
-      new Set(relativePaths.flatMap((relativePath) => enclosingDirectoriesOf(relativePath))),
-      (directory) => isNamedPackageDirectory(path.join(packageDirectory, directory)),
+      enclosingDirectoriesAmong(relativePaths),
+      (directory) => isPackageDirectory(path.join(packageDirectory, directory)),
       { concurrency: "unbounded" },
     );
     return nestedPackageDirectories.toSorted();
@@ -29,6 +29,13 @@ export const nestedPackageDirectoriesAmong = (
 
 export const isInsideAnyDirectory = (relativePath: string, directories: readonly string[]) =>
   directories.some((directory) => relativePath.startsWith(`${directory}/`));
+
+const INSTALLED_PACKAGES_DIRECTORY = "node_modules";
+
+export const nestedPackageDirectoriesWithARun = (nestedPackageDirectories: readonly string[]) =>
+  nestedPackageDirectories.filter(
+    (nested) => !nested.split("/").includes(INSTALLED_PACKAGES_DIRECTORY),
+  );
 
 const isExistingNonDirectory = (location: string) =>
   Effect.gen(function* () {
@@ -72,8 +79,3 @@ export const listedPackageFiles = (packageDirectory: string, pathspecs: readonly
       nestedPackageDirectories,
     };
   });
-
-export const existingPackageFiles = (packageDirectory: string, pathspecs: readonly string[]) =>
-  listedPackageFiles(packageDirectory, pathspecs).pipe(
-    Effect.map(({ packageFiles }) => packageFiles),
-  );

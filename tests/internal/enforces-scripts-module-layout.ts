@@ -3,13 +3,7 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect } from "effect";
 
-import { findFileLayoutViolations } from "../../src/lib/tasks/lib/enforce-file-layout/internal/find-file-layout-violations.ts";
-import { findExportPlacementViolations } from "../../src/lib/tasks/lib/place-exports-in-the-narrowest-directory/internal/find-export-placement-violations.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { ProjectQueryCachesLive } from "../../src/lib/tasks/shared/provide-project-query-caches.ts";
-import { openTypeScriptProjects } from "../../src/lib/tasks/shared/query-the-typescript-project.ts";
-import { listedViolations } from "../../src/shared/format-reported-failures.ts";
-import { makeProject } from "../shared/checked-project.ts";
+import { checkOutput } from "../shared/check-output.ts";
 
 const SHARED_WITH_TESTS = {
   ".gitignore": "node_modules\n",
@@ -27,9 +21,10 @@ const SHARED_WITH_TESTS = {
 export const refusesScriptHelpersOutsideTheModuleLayout = Task.make({
   name: "a scripts helper module outside lib/ is reported with its destination, and shared helpers used by only the scripts root or one child module are reported",
   run: Effect.gen(function* () {
-    const { directory, tsconfigFile } = yield* makeProject(
-      REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT,
-      {
+    const output = yield* checkOutput({
+      selectors: ["layout", "checker-queries"],
+      groupDiagnosticsByTask: true,
+      files: {
         ...SHARED_WITH_TESTS,
         "scripts/build.ts": [
           'import { build } from "./platform/index.ts";',
@@ -58,38 +53,33 @@ export const refusesScriptHelpersOutsideTheModuleLayout = Task.make({
         ].join("\n"),
         "scripts/shared/only.ts": "export const ONLY = 2;\n",
       },
-    );
-    const layout = yield* findFileLayoutViolations(directory).pipe(
-      Effect.as(""),
-      Effect.catchTag("FileLayoutViolations", (failure) =>
-        Effect.succeed(listedViolations(failure.violations)),
-      ),
-    );
-    expect(layout).toBe(
-      "scripts/platform: error DirectoryOutsideModuleLayout: is a directory in the module scripts/ other than internal/, shared/ or lib/. Move it to scripts/lib/platform/",
-    );
-    const placement = yield* findExportPlacementViolations(
-      tsconfigFile,
-      openTypeScriptProjects(tsconfigFile),
-    ).pipe(
-      Effect.as(""),
-      Effect.catchTag("ExportPlacementViolations", (failure) =>
-        Effect.succeed(listedViolations(failure.violations)),
-      ),
-    );
-    expect(placement.split("\n").toSorted()).toEqual([
-      "scripts/shared/only.ts: error SharedFileWithOneUser: is in scripts/shared/, but only scripts/platform/ uses it outside tests and unreached code",
-      "scripts/shared/run-tests.ts: error SharedFileWithOneUser: is in scripts/shared/, but no submodule of scripts/ uses it outside tests and unreached code",
-    ]);
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "check.ts": "failed",
+        layout: "failed",
+        "checker-queries": "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] scripts/shared/only.ts: export-placement SharedFileWithOneUser: is in scripts/shared/, but only scripts/platform/ uses it outside tests and unreached code",
+        "error: [checker-queries] scripts/shared/run-tests.ts: export-placement SharedFileWithOneUser: is in scripts/shared/, but no submodule of scripts/ uses it outside tests and unreached code",
+        "error: [layout] scripts/platform: DirectoryOutsideModuleLayout: is a directory in the module scripts/ other than internal/, shared/ or lib/. Move it to scripts/lib/platform/",
+      ],
+    });
+  }),
 });
 
 export const acceptsScriptHelpersInTheModuleLayout = Task.make({
   name: "runnable scripts, internal helpers, child modules in lib/ and helpers shared with tests pass without a scripts/index.ts",
   run: Effect.gen(function* () {
-    const { directory, tsconfigFile } = yield* makeProject(
-      REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT,
-      {
+    const output = yield* checkOutput({
+      selectors: ["layout", "checker-queries"],
+      groupDiagnosticsByTask: true,
+      files: {
         ...SHARED_WITH_TESTS,
         "scripts/build.ts": [
           'import { build } from "./lib/platform/index.ts";',
@@ -118,8 +108,18 @@ export const acceptsScriptHelpersInTheModuleLayout = Task.make({
         ].join("\n"),
         "scripts/lib/platform/internal/only.ts": "export const ONLY = 2;\n",
       },
-    );
-    yield* findFileLayoutViolations(directory);
-    yield* findExportPlacementViolations(tsconfigFile, openTypeScriptProjects(tsconfigFile));
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+    });
+    expect(output).toEqual({
+      status: 0,
+      tasks: {
+        "check.ts": "passed",
+        layout: "passed",
+        "checker-queries": "passed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+      },
+      diagnostics: [],
+    });
+  }),
 });

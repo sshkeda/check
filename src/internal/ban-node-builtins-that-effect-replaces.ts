@@ -1,19 +1,17 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-import {
-  NODE_BUILTIN_RULES,
-  nodeBuiltinNameOf,
-} from "../shared/lint-rule-messages-and-patterns.ts";
+import type { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+import { nodeBuiltinNameOf } from "../shared/normalize-node-builtin-module-specifiers.ts";
 import {
   importsOnlyTypes,
   moduleExportName,
   staticKeyName,
 } from "./resolve-what-an-expression-imports.ts";
 
-export const nodeBuiltinRule = (ruleName: keyof typeof NODE_BUILTIN_RULES) => {
-  const bannedModules: ReadonlySet<string> = new Set(NODE_BUILTIN_RULES[ruleName].modules);
-  const allowedImports: ReadonlySet<string> = new Set(NODE_BUILTIN_RULES[ruleName].allowedImports);
+export const nodeBuiltinRule = (rule: (typeof RULE_REGISTRY.nodeBuiltins)[number]) => {
+  const bannedModules: ReadonlySet<string> = new Set(rule.modules);
+  const allowedImports: ReadonlySet<string> = new Set(rule.allowedImports);
   const isErasedOrAllowed = (specifier: ESTree.ImportSpecifier) => {
     const isErased = specifier.importKind === "type";
     return isErased || allowedImports.has(moduleExportName(specifier.imported));
@@ -24,10 +22,7 @@ export const nodeBuiltinRule = (ruleName: keyof typeof NODE_BUILTIN_RULES) => {
       (specifier) => specifier.type === "ImportSpecifier" && isErasedOrAllowed(specifier),
     );
   return defineRule({
-    meta: {
-      type: "problem",
-      messages: { builtin: "importing {{source}} is banned" },
-    },
+    meta: rule.meta,
     create(context) {
       const check = (node: ESTree.Node, source: string) => {
         if (bannedModules.has(nodeBuiltinNameOf(source))) {

@@ -1,6 +1,8 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+import { isEditedAfterTypeScriptReadIt, typedLintEvidenceFor } from "./read-typed-lint-evidence.ts";
 import { effectModuleOperation, staticKeyName } from "./resolve-what-an-expression-imports.ts";
 
 const isUnknownAnnotation = (annotation: ESTree.TSTypeAnnotation | null | undefined) =>
@@ -25,16 +27,12 @@ const annotatedParameter = (parameter: ESTree.Node) => {
     : undefined;
 };
 
-const isCallback = (node: ESTree.ArrowFunctionExpression | ESTree.Function) =>
-  node.parent.type === "CallExpression" ||
-  (node.parent.type === "Property" && node.parent.value === node);
+const { schemaDecoderPrefix, schemaPredicate, patterns } = RULE_REGISTRY.unknownBoundaries;
 
-const CLASS_MEMBERS: ReadonlySet<string> = new Set(["MethodDefinition", "PropertyDefinition"]);
-
-const memberOfFunction = (node: Parameters<typeof isCallback>[0]) => {
+const memberOfFunction = (node: ESTree.ArrowFunctionExpression | ESTree.Function) => {
   const parent = node.parent;
   const isMemberValue =
-    (CLASS_MEMBERS.has(parent.type) || parent.type === "Property") &&
+    (patterns.CLASS_MEMBERS.has(parent.type) || parent.type === "Property") &&
     "value" in parent &&
     parent.value === node;
   return isMemberValue ? parent : undefined;
@@ -46,7 +44,7 @@ const memberKeyName = (member: NonNullable<ReturnType<typeof memberOfFunction>>)
   return isUncomputedIdentifierKey ? key.name : staticKeyName(key);
 };
 
-const reportedFunctionName = (node: Parameters<typeof isCallback>[0]) => {
+const reportedFunctionName = (node: Parameters<typeof memberOfFunction>[0]) => {
   if (node.id) {
     return node.id.name;
   }
@@ -89,7 +87,7 @@ const isMemberOfAnExport = (member: NonNullable<ReturnType<typeof memberOfFuncti
   );
 };
 
-const isDeclaredForExport = (node: Parameters<typeof isCallback>[0]) => {
+const isDeclaredForExport = (node: Parameters<typeof memberOfFunction>[0]) => {
   const isFunctionDeclaration =
     node.type === "FunctionDeclaration" || node.type === "TSDeclareFunction";
   if (isFunctionDeclaration) {
@@ -100,24 +98,25 @@ const isDeclaredForExport = (node: Parameters<typeof isCallback>[0]) => {
 };
 
 export const noUnknownBoundaries = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      parameter: "parameter {{name}} is typed unknown",
-      returnType: "{{name}} returns unknown",
-    },
-  },
+  meta: RULE_REGISTRY.unknownBoundaries.meta,
   create(context) {
+    if (isEditedAfterTypeScriptReadIt(context)) {
+      return {};
+    }
+    const contextualUnknownParameters = new Set(
+      typedLintEvidenceFor(context)?.contextualUnknownParameters,
+    );
     const isSchemaDecoder = (callee: ESTree.Node) => {
       const target = callee.type === "CallExpression" ? callee.callee : callee;
       const operation = effectModuleOperation(target, context.sourceCode, "Schema");
       return (
-        operation !== undefined && (operation.startsWith("decodeUnknown") || operation === "is")
+        operation !== undefined &&
+        (operation.startsWith(schemaDecoderPrefix) || operation === schemaPredicate)
       );
     };
 
     const isDecodedRightAway = (
-      node: Parameters<typeof isCallback>[0],
+      node: Parameters<typeof memberOfFunction>[0],
       identifier: ESTree.BindingIdentifier,
     ) => {
       const variable = context.sourceCode
@@ -137,7 +136,7 @@ export const noUnknownBoundaries = defineRule({
       );
     };
 
-    const checkFunction = (node: Parameters<typeof isCallback>[0]) => {
+    const checkFunction = (node: Parameters<typeof memberOfFunction>[0]) => {
       for (const parameter of node.params) {
         const annotated = annotatedParameter(parameter);
         if (annotated === undefined) {
@@ -146,9 +145,7 @@ export const noUnknownBoundaries = defineRule({
         if (!isUnknownAnnotation(annotated.annotation)) {
           continue;
         }
-        const isCauseParameterOfCallback =
-          annotated.identifier.name === "cause" && isCallback(node);
-        if (isCauseParameterOfCallback) {
+        if (contextualUnknownParameters.has(parameter.range[0])) {
           continue;
         }
         if (isDecodedRightAway(node, annotated.identifier)) {

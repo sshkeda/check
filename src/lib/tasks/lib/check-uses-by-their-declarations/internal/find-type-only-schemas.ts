@@ -1,5 +1,4 @@
 import { Effect } from "effect";
-import type { Schema } from "effect";
 import { NodeFlags, SyntaxKind } from "typescript/unstable/ast";
 import type { Identifier, Node, SourceFile } from "typescript/unstable/ast";
 import {
@@ -24,19 +23,23 @@ import {
 } from "typescript/unstable/ast/is";
 import type { Checker, NodeHandle } from "typescript/unstable/async";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import {
-  CONCURRENT_TYPESCRIPT_REQUESTS,
   followedImportAliases,
   nodePosition,
   parentOf,
   resolvedSymbols,
-  typeScriptRequest,
   valueSymbolAt,
 } from "../../../shared/query-the-typescript-project.ts";
 import type { openTypeScriptProjects } from "../../../shared/query-the-typescript-project.ts";
-import { SchemaUsedOnlyAsType } from "./declared-use-errors.ts";
+import {
+  resolveTypeScriptNode,
+  CONCURRENT_TYPESCRIPT_REQUESTS,
+  typeScriptRequest,
+} from "../../../shared/request-typescript-facts.ts";
 
-const SCHEMA_TYPE_ID = "~effect/Schema/Schema" satisfies keyof Schema.Top;
+const { schemaTypeId: SCHEMA_TYPE_ID, SchemaUsedOnlyAsType } = RULE_REGISTRY.declaredUses;
+
 const DEFAULT_EXPORT_NAME = "default";
 
 const nodesIn = <Found extends Node>(root: Node, isWanted: (node: Node) => node is Found) => {
@@ -220,8 +223,10 @@ export const findTypeOnlySchemas = (
             }),
           ).values(),
         ];
-        const types = yield* typeScriptRequest("read the types of type-read variables", () =>
-          checker.getTypeOfSymbol(variables.map(({ symbol }) => symbol)),
+        const types = yield* typeScriptRequest(
+          checker,
+          "read the types of type-read variables",
+          () => checker.getTypeOfSymbol(variables.map(({ symbol }) => symbol)),
         );
         const typed = variables.flatMap((variable, index) => {
           const type = types[index];
@@ -230,7 +235,7 @@ export const findTypeOnlySchemas = (
         const schemaTypeIds = yield* Effect.forEach(
           typed,
           ({ type }) =>
-            typeScriptRequest("read the schema type id", () =>
+            typeScriptRequest(checker, "read the schema type id", () =>
               checker.getPropertyOfType(type, SCHEMA_TYPE_ID),
             ),
           { concurrency: CONCURRENT_TYPESCRIPT_REQUESTS },
@@ -238,7 +243,7 @@ export const findTypeOnlySchemas = (
         const declared = yield* Effect.forEach(
           typed.filter((_entry, index) => schemaTypeIds[index] !== undefined),
           ({ declaration }) =>
-            typeScriptRequest("read a schema declaration", () => declaration.resolve()).pipe(
+            resolveTypeScriptNode(checker, "read a schema declaration", declaration).pipe(
               Effect.map((node) => ({ declaration, node })),
             ),
           { concurrency: CONCURRENT_TYPESCRIPT_REQUESTS },
@@ -340,13 +345,15 @@ export const findTypeOnlySchemas = (
       if (modules.length === 0) {
         continue;
       }
-      const moduleSymbols = yield* typeScriptRequest("resolve modules read whole", () =>
+      const moduleSymbols = yield* typeScriptRequest(checker, "resolve modules read whole", () =>
         checker.getSymbolAtLocation(modules),
       );
       const moduleExports = yield* Effect.forEach(
         moduleSymbols.filter((symbol) => symbol !== undefined),
         (symbol) =>
-          typeScriptRequest("list a module's exports", () => checker.getExportsOfModule(symbol)),
+          typeScriptRequest(checker, "list a module's exports", () =>
+            checker.getExportsOfModule(symbol),
+          ),
         { concurrency: CONCURRENT_TYPESCRIPT_REQUESTS },
       );
       for (const symbol of yield* followedImportAliases(checker, moduleExports.flat())) {

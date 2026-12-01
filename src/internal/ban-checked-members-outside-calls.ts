@@ -1,17 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
-import { OPERATIONS_THAT_HANDLE_UNNAMED_FAILURES } from "../shared/bans-each-permission-lifts.ts";
-import { NUMBER_PARSERS } from "./ban-parsing-outside-data-without-a-schema.ts";
-import {
-  DATE_TIME_FORMAT,
-  TIMED_WAITS,
-} from "./ban-reading-the-clock-and-sleeping-outside-effect.ts";
-import {
-  DEADLINE_OPERATIONS,
-  POLLING_OPERATIONS,
-} from "./ban-timer-schedules-without-deadlines.ts";
-import { SERVICE_FACTORIES } from "./match-effect-service-factories.ts";
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   effectModuleOperation,
   isGlobalReference,
@@ -21,56 +11,11 @@ import {
   rootOf,
 } from "./resolve-what-an-expression-imports.ts";
 
-const RECOVERY_PREFIX = "catch";
-const ERROR_MAPPING = "mapError";
-
-const COLLECTING_OPERATION = "all";
-
-const isBannedRecovery = (moduleName: "Channel" | "Effect" | "Stream", operation: string) =>
-  OPERATIONS_THAT_HANDLE_UNNAMED_FAILURES[moduleName].some(
-    (banned: string) => banned === operation,
-  );
-
-const isRecoveryCheckedAtItsCall = (
-  moduleName: "Channel" | "Effect" | "Stream",
-  operation: string,
-) =>
-  (operation.startsWith(RECOVERY_PREFIX) || operation === ERROR_MAPPING) &&
-  !isBannedRecovery(moduleName, operation);
-
-const STREAM_RETRY = "retry";
-
-const EFFECT_MEMBERS_CHECKED_AT_THEIR_CALLS: ReadonlyMap<string, (operation: string) => boolean> =
-  new Map([
-    [
-      "Effect",
-      (operation: string) =>
-        isRecoveryCheckedAtItsCall("Effect", operation) ||
-        operation === COLLECTING_OPERATION ||
-        POLLING_OPERATIONS.has(operation) ||
-        DEADLINE_OPERATIONS.has(operation),
-    ],
-    [
-      "Stream",
-      (operation: string) =>
-        isRecoveryCheckedAtItsCall("Stream", operation) || operation === STREAM_RETRY,
-    ],
-    ["Channel", (operation: string) => isRecoveryCheckedAtItsCall("Channel", operation)],
-    ["Context", (operation: string) => SERVICE_FACTORIES.has(operation)],
-    ["PlatformError", (operation: string) => operation === "systemError"],
-  ]);
-
-const GLOBAL_MEMBERS_CHECKED_AT_THEIR_CALLS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ["Atomics", TIMED_WAITS],
-  ["Intl", new Set([DATE_TIME_FORMAT])],
-  ["Number", NUMBER_PARSERS],
-]);
-
 const effectMemberNamed = (node: ESTree.Node, sourceCode: SourceCode) => {
   if (!isImportBinding(rootOf(node), sourceCode)) {
     return;
   }
-  return [...EFFECT_MEMBERS_CHECKED_AT_THEIR_CALLS]
+  return [...RULE_REGISTRY.uncalledMembers.effectMembers]
     .map(([moduleName, isCheckedAtItsCall]) => {
       const operation = effectModuleOperation(node, sourceCode, moduleName);
       const isChecked = operation !== undefined && isCheckedAtItsCall(operation);
@@ -83,7 +28,9 @@ const globalMemberNamed = (node: ESTree.MemberExpression, sourceCode: SourceCode
   const member = memberName(node);
   const objectName = node.object.type === "Identifier" ? node.object.name : undefined;
   const members =
-    objectName === undefined ? undefined : GLOBAL_MEMBERS_CHECKED_AT_THEIR_CALLS.get(objectName);
+    objectName === undefined
+      ? undefined
+      : RULE_REGISTRY.uncalledMembers.globalMembers.get(objectName);
   const isCheckedGlobalMember =
     objectName !== undefined &&
     member !== undefined &&
@@ -123,12 +70,7 @@ const isValueReference = (node: ESTree.Node) => {
 };
 
 export const noUncalledMembers = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      uncalled: "{{member}} is used as a value instead of being called where it is named",
-    },
-  },
+  meta: RULE_REGISTRY.uncalledMembers.meta,
   create(context) {
     const { sourceCode } = context;
     const report = (node: ESTree.Node, member: string | undefined) => {

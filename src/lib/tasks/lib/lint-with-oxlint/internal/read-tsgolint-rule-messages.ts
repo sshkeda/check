@@ -1,5 +1,9 @@
 import { Array as Arrays, Option, Result, Schema } from "effect";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+
+const { EnumLintFailed } = RULE_REGISTRY.enumAssignments;
+
 const HEADER_BYTES = 5;
 const MESSAGE_KIND_OFFSET = 4;
 const ERROR_MESSAGE = 0;
@@ -17,14 +21,6 @@ const DIAGNOSTIC = Schema.fromJsonString(
 );
 
 const FAILURE = Schema.fromJsonString(Schema.Struct({ error: Schema.String }));
-
-export class EnumLintFailed extends Schema.TaggedError<EnumLintFailed>()("EnumLintFailed", {
-  reason: Schema.String,
-}) {
-  public override get message() {
-    return `no-unsafe-enum-assignment failed: ${this.reason}`;
-  }
-}
 
 const decodeMessage = <Message extends Schema.Codec<unknown, string>>(
   schema: Message,

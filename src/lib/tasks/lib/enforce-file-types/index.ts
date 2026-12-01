@@ -1,13 +1,15 @@
 import { Task } from "@sshkeda/task";
 import { Effect } from "effect";
 
+import { RULE_REGISTRY } from "../../../rule-registry/index.ts";
+import { ProjectModelForWorker } from "../../shared/build-the-project-model.ts";
 import { lintConfigFile } from "../../shared/declare-lint-config-task.ts";
-import { ProjectQueryCachesLive } from "../../shared/provide-project-query-caches.ts";
 import { fileTypeViolationsOfEachPackage } from "./internal/find-file-type-violations.ts";
 
 export const fileTypes = Task.make({
-  name: "file-types",
+  name: RULE_REGISTRY.fileTypes.task,
+  worker: "parent",
   run: Effect.andThen(lintConfigFile, fileTypeViolationsOfEachPackage).pipe(
-    Effect.provide(ProjectQueryCachesLive),
+    Effect.provide(ProjectModelForWorker),
   ),
 });

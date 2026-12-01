@@ -7,67 +7,55 @@ import {
   isVoidExpression,
   isYieldExpression,
 } from "typescript/unstable/ast/is";
-import {
-  ElementFlags,
-  isErrorType,
-  isObjectType,
-  isStringMappingType,
-  isTemplateLiteralType,
-  isTupleType,
-  isTypeReference,
-  ObjectFlags,
-  SignatureKind,
-  TypeFlags,
-} from "typescript/unstable/async";
-import type { Checker, Type } from "typescript/unstable/async";
+import type { Checker } from "typescript/unstable/async";
 
-import { isUnderTestDirectory } from "../../../shared/classify-files-by-role.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import {
   callsIn,
-  CONCURRENT_TYPESCRIPT_REQUESTS,
   nodePosition,
   packageCalleesIn,
-  packageFileOf,
-  requiredTypeScriptRequest,
   resolvedSymbols,
-  typeMembers,
-  typeScriptRequest,
 } from "../../../shared/query-the-typescript-project.ts";
 import type { openTypeScriptProjects } from "../../../shared/query-the-typescript-project.ts";
 import {
   outermostWrapperOf,
-  pipedStepsOf,
+  pipeStepInputs,
   referencedNameOf,
   withoutWrappers,
 } from "../../../shared/read-piped-steps-through-wrappers.ts";
+import {
+  CONCURRENT_TYPESCRIPT_REQUESTS,
+  packageFileOf,
+  typeScriptRequest,
+} from "../../../shared/request-typescript-facts.ts";
 import { absolutePathOf } from "../../../shared/resolve-absolute-paths.ts";
-import { ForkFailureUnobserved, UnobservedForkFailuresRefused } from "./fork-failure-errors.ts";
+import { failuresOf, namedFailures } from "./read-fork-failure-types.ts";
 
-const EFFECT_TYPE_ID = "~effect/Effect" satisfies keyof Effect.Effect<unknown>;
-const FAILURE_VARIANCE = "_E";
-const EFFECT_DECLARATION_FILE = "effect/dist/effect.d.ts";
-const RUN_FORK = "runFork";
-const RUN_FORK_WITH = "runForkWith";
-const FIBER_FORKS: ReadonlySet<string> = new Set([RUN_FORK, RUN_FORK_WITH]);
-const EFFECT_FORK_NAMES = ["forkChild", "forkScoped", "forkIn", "forkDetach"] as const;
-const EFFECT_FORKS: ReadonlySet<string> = new Set(EFFECT_FORK_NAMES);
-const BARE_FORKS: ReadonlySet<string> = new Set([RUN_FORK, ...EFFECT_FORK_NAMES]);
-const FAILURE_HIDING_NAMES = ["exit", "result", "option"] as const;
-const FAILURE_HIDING_STEPS: ReadonlySet<string> = new Set(FAILURE_HIDING_NAMES);
-const VALUE_DISCARD_NAMES = ["asVoid", "as"] as const;
-const VALUE_DISCARDS: ReadonlySet<string> = new Set(VALUE_DISCARD_NAMES);
-const STEP_NAMES: ReadonlySet<string> = new Set([
-  RUN_FORK,
-  ...EFFECT_FORK_NAMES,
-  ...FAILURE_HIDING_NAMES,
-  ...VALUE_DISCARD_NAMES,
-]);
-const OPEN_TYPES =
-  TypeFlags.TypeVariable |
-  TypeFlags.Conditional |
-  TypeFlags.Substitution |
-  TypeFlags.Index |
-  TypeFlags.Intersection;
+const {
+  declarationFile: EFFECT_DECLARATION_FILE,
+  runForkName: RUN_FORK,
+  runForkWithName: RUN_FORK_WITH,
+  fiberForks: FIBER_FORKS,
+  effectForks: EFFECT_FORKS,
+  bareForks: BARE_FORKS,
+  failureHidingSteps: FAILURE_HIDING_STEPS,
+  valueDiscards: VALUE_DISCARDS,
+  stepNames: STEP_NAMES,
+  ForkFailureUnobserved,
+  UnobservedForkFailuresRefused,
+} = RULE_REGISTRY.forkFailures;
+
+const PIPE = "pipe";
+
+const pipedStepsOf = (call: CallExpression) => {
+  if (referencedNameOf(call.expression)?.text !== PIPE) {
+    return;
+  }
+  const callee = withoutWrappers(call.expression);
+  return isPropertyAccessExpression(callee)
+    ? [callee.expression, ...call.arguments]
+    : [...call.arguments];
+};
 
 const isSameNode = (left: Node, right: Node) => left.pos === right.pos && left.end === right.end;
 
@@ -95,121 +83,6 @@ const isYieldedAndThrownAway = (value: Node) => {
   const isDelegated = isYieldExpression(parent) && parent.asteriskToken !== undefined;
   return isDelegated && isThrownAway(parent);
 };
-
-const argumentIndexOf = (call: CallExpression, node: Node) => {
-  const outer = outermostWrapperOf(node);
-  return call.arguments.findIndex((argument) => isSameNode(argument, outer));
-};
-
-const pipeStepInputs = (checker: Checker, pipe: CallExpression, step: Node) =>
-  Effect.gen(function* () {
-    const signature = yield* typeScriptRequest("resolve a pipe's signature", () =>
-      checker.getResolvedSignature(pipe),
-    );
-    const stepType =
-      signature === undefined
-        ? undefined
-        : yield* typeScriptRequest("read a pipe step's type", () =>
-            checker.getParameterType(signature, argumentIndexOf(pipe, step)),
-          );
-    const stepSignatures =
-      stepType === undefined
-        ? []
-        : yield* typeScriptRequest("read a pipe step's signatures", () =>
-            checker.getSignaturesOfType(stepType, SignatureKind.Call),
-          );
-    const inputs = yield* Effect.forEach(stepSignatures, (stepSignature) =>
-      typeScriptRequest("read a pipe step's input", () =>
-        checker.getParameterType(stepSignature, 0),
-      ),
-    );
-    return inputs.filter((input) => input !== undefined);
-  });
-
-const failuresOf = (checker: Checker, effect: Type) =>
-  Effect.gen(function* () {
-    const members = yield* typeMembers(effect);
-    const failures = yield* Effect.forEach(members, (member) =>
-      Effect.gen(function* () {
-        const marker = yield* typeScriptRequest("read a type id", () =>
-          checker.getPropertyOfType(member, EFFECT_TYPE_ID),
-        );
-        if (marker === undefined) {
-          return [];
-        }
-        const markerType = yield* requiredTypeScriptRequest("read the type of a type id", () =>
-          checker.getTypeOfSymbol(marker),
-        );
-        const variance = yield* typeScriptRequest("read a failure variance", () =>
-          checker.getPropertyOfType(markerType, FAILURE_VARIANCE),
-        );
-        if (variance === undefined) {
-          return [];
-        }
-        const varianceType = yield* requiredTypeScriptRequest(
-          "read the type of a failure variance",
-          () => checker.getTypeOfSymbol(variance),
-        );
-        const signatures = yield* typeScriptRequest("read the signature of a variance", () =>
-          checker.getSignaturesOfType(varianceType, SignatureKind.Call),
-        );
-        return yield* Effect.forEach(signatures, (signature) =>
-          requiredTypeScriptRequest("read the failure a variance holds", () =>
-            checker.getReturnTypeOfSignature(signature),
-          ),
-        );
-      }),
-    );
-    return failures.flat();
-  });
-
-const isOpen = (
-  failure: Type,
-): Effect.Effect<boolean, Effect.Error<ReturnType<typeof typeScriptRequest>>> =>
-  Effect.gen(function* () {
-    const isMapped = isObjectType(failure) && (failure.objectFlags & ObjectFlags.Mapped) !== 0;
-    const isOpenByKind = (failure.flags & OPEN_TYPES) !== 0 || isMapped;
-    if (isOpenByKind) {
-      return true;
-    }
-    const tuple = isTypeReference(failure)
-      ? yield* typeScriptRequest("read the type a reference refers to", () => failure.getTarget())
-      : undefined;
-    const isSpreadTuple =
-      tuple !== undefined &&
-      isTupleType(tuple) &&
-      Array.isArray(tuple.elementFlags) &&
-      tuple.elementFlags.some((flags) => (flags & ElementFlags.Variadic) !== 0);
-    if (isSpreadTuple) {
-      return true;
-    }
-    const templateParts = isTemplateLiteralType(failure)
-      ? yield* typeScriptRequest("read the parts of a template type", () => failure.getTypes())
-      : [];
-    const mappedStrings = isStringMappingType(failure)
-      ? [yield* typeScriptRequest("read the type a string mapping maps", () => failure.getTarget())]
-      : [];
-    const openParts = yield* Effect.forEach([...templateParts, ...mappedStrings], isOpen);
-    return openParts.some(Boolean);
-  });
-
-const namedFailures = (checker: Checker, failureTypes: readonly Type[]) =>
-  Effect.gen(function* () {
-    const members = (yield* Effect.forEach(failureTypes, (failure) => typeMembers(failure))).flat();
-    const isUnknown = members.some(
-      (member) => (member.flags & TypeFlags.AnyOrUnknown) !== 0 || isErrorType(member),
-    );
-    if (isUnknown) {
-      return [];
-    }
-    const failures = members.filter((member) => (member.flags & TypeFlags.Never) === 0);
-    const openness = yield* Effect.forEach(failures, isOpen);
-    const concreteFailures = failures.filter((_failure, index) => openness[index] !== true);
-    const names = yield* Effect.forEach(concreteFailures, (failure) =>
-      typeScriptRequest("name a failure type", () => checker.typeToString(failure)),
-    );
-    return [...new Set(names)].toSorted();
-  });
 
 const fileViolations = (
   checker: Checker,
@@ -258,9 +131,9 @@ const fileViolations = (
     };
 
     const typesAt = (node: Node) =>
-      typeScriptRequest("read a forked effect's type", () => checker.getTypeAtLocation(node)).pipe(
-        Effect.map((type) => (type === undefined ? [] : [type])),
-      );
+      typeScriptRequest(checker, "read a forked effect's type", () =>
+        checker.getTypeAtLocation(node),
+      ).pipe(Effect.map((type) => (type === undefined ? [] : [type])));
 
     const effectsBeforeHiding = (effect: Node) => {
       const value = withoutWrappers(effect);
@@ -318,7 +191,6 @@ const fileViolations = (
         const position = pipePositionOf(call);
         const isStep = position !== undefined && position.index > 0;
         const isRunnerMade = name === RUN_FORK_WITH && !returnedBySignature;
-        const takesOptions = FIBER_FORKS.has(name) && call.arguments.length !== 1;
         const isPipedRunFork = isStep && name === RUN_FORK;
         const isSkipped = !isFork || isPipedRunFork;
         if (isSkipped) {
@@ -336,8 +208,7 @@ const fileViolations = (
         if (isCalledAtOnce) {
           return [{ fork: curried, name, input: curried.arguments.at(0) }];
         }
-        const isNotAFork = isRunnerMade || takesOptions;
-        return isNotAFork ? [] : [{ fork: call, name, input: call.arguments.at(0) }];
+        return isRunnerMade ? [] : [{ fork: call, name, input: call.arguments.at(0) }];
       }),
       ...[...operationOfStep].flatMap(([step, { name }]) =>
         BARE_FORKS.has(name) ? [{ fork: step, name, input: undefined }] : [],
@@ -389,7 +260,7 @@ export const findUnobservedForkFailures = <OpeningError, OpeningRequirement>(
       yield* openedProjects,
       ({ checker, sourceFiles }) =>
         Effect.forEach(
-          sourceFiles.filter(({ displayName }) => !isUnderTestDirectory(displayName)),
+          sourceFiles,
           ({ sourceFile, displayName }) =>
             fileViolations(checker, projectDirectory, sourceFile, displayName),
           { concurrency: CONCURRENT_TYPESCRIPT_REQUESTS },

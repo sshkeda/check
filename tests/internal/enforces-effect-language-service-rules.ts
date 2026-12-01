@@ -1,155 +1,80 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Effect, FileSystem, Path, Schema } from "effect";
+import { Effect, FileSystem, Path } from "effect";
 
+import { checkOutput, STRICT_COMPILER_OPTIONS } from "../shared/check-output.ts";
 import {
-  checkEffectDiagnosticsOfProject,
-  EFFECT_DIAGNOSTIC_SEVERITY,
-} from "../../src/lib/tasks/lib/check-effect-diagnostics-with-effect-tsgo/internal/check-effect-diagnostics-with-effect-tsgo.ts";
-import { encodeJson } from "../../src/lib/tasks/shared/encode-compact-json.ts";
+  encodeFixtureJson,
+  makeProject,
+  stagedCheckModule,
+  writtenFiles,
+} from "../shared/checked-project.ts";
 
-const EFFECT_TSGO_SCHEMA = Schema.fromJsonString(
-  Schema.Struct({
-    definitions: Schema.Struct({
-      effectLanguageServicePluginDiagnosticSeverityDefinition: Schema.Struct({
-        properties: Schema.Record(Schema.String, Schema.Struct({ default: Schema.String })),
-      }),
-    }),
-  }),
-);
-
-const EFFECT_TRY_CALLS_WITHOUT_CATCH = 2;
-
-const diagnose = (source: string) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const repository = yield* path.fromFileUrl(new URL("../../", import.meta.url));
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    yield* fileSystem.symlink(
-      path.join(repository, "node_modules"),
-      path.join(directory, "node_modules"),
-    );
-    yield* fileSystem.writeFileString(
-      path.join(directory, "tsconfig.json"),
-      yield* encodeJson({ extends: path.join(repository, "tsconfig.json"), include: ["main.ts"] }),
-    );
-    yield* fileSystem.writeFileString(path.join(directory, "main.ts"), source);
-    return yield* checkEffectDiagnosticsOfProject(path.join(directory, "tsconfig.json"));
-  }).pipe(Effect.scoped);
-
-export const allowsUnstableApisWithExplicitRecovery = Task.make({
-  name: "Effect diagnostics allow unstable APIs and do not recommend Effect.ignore or Effect.orDie",
-  run: Effect.gen(function* () {
-    yield* diagnose(
-      'import { FileSystem } from "effect"; export const unstable = FileSystem.layerNoop;',
-    );
-    yield* diagnose(
-      'import { Effect } from "effect"; export const recovered = Effect.fail("failure").pipe(Effect.catch(() => Effect.void));',
-    );
-  }),
-});
-
-export const leavesBuiltinImportsToOxlint = Task.make({
-  name: "Effect diagnostics leave Node built-in imports to oxlint rules and reject crypto.randomUUID",
-  run: Effect.gen(function* () {
-    yield* diagnose(
-      'import { appendFileSync } from "node:fs"; export const append = appendFileSync;',
-    );
-    const report = yield* diagnose("export const identifier = crypto.randomUUID();").pipe(
-      Effect.as(""),
-      Effect.catchTag("ToolExited", (exited) => Effect.succeed(exited.standardOutput)),
-    );
-    expect(report).toContain('"name": "cryptoRandomUUID"');
-  }),
-});
-
-export const runsEffectDiagnosticsWithoutNode = Task.make({
-  name: "Effect diagnostics use Bun when Node is not on PATH",
+export const effectDiagnosticsRunWithoutNode = Task.make({
+  name: "Check's Effect language service works without Node and reports only the configured diagnostics",
   run: Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const repository = yield* path.fromFileUrl(new URL("../../", import.meta.url));
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
+    const project = yield* makeProject(STRICT_COMPILER_OPTIONS, {
+      ".gitignore": "node_modules\noxlint.config.ts\n",
+      "builtin.ts":
+        'import { appendFileSync } from "node:fs";\n\nexport const append = appendFileSync;\n',
+      "recovered.ts":
+        'import { Effect } from "effect";\n\nexport const recovered = Effect.fail("failure").pipe(Effect.catch(() => Effect.void));\n',
+      "unstable.ts":
+        'import { FileSystem } from "effect";\n\nexport const unstable = FileSystem.layerNoop;\n',
+    });
     const nodeFreePath = yield* fileSystem.makeTempDirectoryScoped();
-    const project = path.join(directory, "tsconfig.json");
-    const source = path.join(directory, "main.ts");
-    const driver = path.join(directory, "diagnose.ts");
-    const implementation = path.join(
-      repository,
-      "src/lib/tasks/lib/check-effect-diagnostics-with-effect-tsgo/internal/check-effect-diagnostics-with-effect-tsgo.ts",
+    const git = (yield* Task.exec("sh", ["-c", "command -v git"])).trim();
+    yield* fileSystem.symlink("/bin/sh", path.join(nodeFreePath, "sh"));
+    yield* fileSystem.symlink(git, path.join(nodeFreePath, "git"));
+    yield* fileSystem.symlink(process.execPath, path.join(nodeFreePath, "bun"));
+    const script = yield* path.fromFileUrl(
+      stagedCheckModule(new URL("../../scripts/check.ts", import.meta.url)),
     );
-    yield* fileSystem.symlink(
-      path.join(repository, "node_modules"),
-      path.join(directory, "node_modules"),
-    );
-    yield* fileSystem.writeFileString(
-      project,
-      yield* encodeJson({ extends: path.join(repository, "tsconfig.json"), include: ["main.ts"] }),
-    );
-    yield* fileSystem.writeFileString(
-      driver,
-      `import { BunServices } from "@effect/platform-bun";\nimport { Effect } from "effect";\nimport { checkEffectDiagnosticsOfProject } from ${yield* encodeJson(implementation)};\nconst result = checkEffectDiagnosticsOfProject(${yield* encodeJson(project)}).pipe(Effect.as("clean"), Effect.catchTag("ToolExited", (error) => Effect.succeed(error.standardOutput)), Effect.provide(BunServices.layer));\nconsole.log(await Effect.runPromise(result));\n`,
-    );
-    const diagnoseWithoutNode = () =>
-      Task.exec(process.execPath, [driver], {
-        cwd: repository,
-        env: { PATH: nodeFreePath },
-      });
-    yield* fileSystem.writeFileString(source, "export const VALUE = 1;\n");
-    expect(yield* diagnoseWithoutNode()).toContain("clean");
-    yield* fileSystem.writeFileString(source, "export const IDENTIFIER = crypto.randomUUID();\n");
-    expect(yield* diagnoseWithoutNode()).toContain('"name": "cryptoRandomUUID"');
+    const fixture = {
+      ...project,
+      command: `${yield* encodeFixtureJson(process.execPath)} ${yield* encodeFixtureJson(script)}`,
+      environment: { PATH: nodeFreePath },
+      selectors: ["effect-tsgo"],
+    };
+    const clean = yield* checkOutput(fixture);
+    expect(clean).toEqual({
+      status: 0,
+      tasks: {
+        "effect-tsgo": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [],
+    });
+
+    yield* writtenFiles(project.directory, {
+      "random.ts": "export const identifier = crypto.randomUUID();\n",
+      "unknown.ts":
+        'import { Effect } from "effect";\n\nconst value: unknown = 1;\nexport const failed = Effect.fail(value);\n',
+      "try.ts":
+        'import { Effect } from "effect";\n\nexport const parsed = Effect.try(() => Number("1"));\nexport const fetched = Effect.tryPromise(() => Promise.resolve(1));\n',
+    });
+    const reported = yield* checkOutput(fixture);
+    expect(reported).toEqual({
+      status: 1,
+      tasks: {
+        "effect-tsgo": "failed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [
+        "error: [effect-tsgo] ToolExited: effect-tsgo exited with code 1",
+        "error: [effect-tsgo] random.ts:1:27: effect(cryptoRandomUUID): This code uses `crypto.randomUUID()`, prefer `SecureRandom` from `effect/crypto` instead.",
+        "error: [effect-tsgo] try.ts:3:23: effect(effectTryWithoutCatch): Effect.try is called without a `catch` handler, so failures surface as the generic `UnknownError`. The object form `{ try, catch }` maps the cause to a typed, domain-specific error.",
+        "error: [effect-tsgo] try.ts:4:24: effect(effectTryWithoutCatch): Effect.tryPromise is called without a `catch` handler, so failures surface as the generic `UnknownError`. The object form `{ try, catch }` maps the cause to a typed, domain-specific error.",
+        "error: [effect-tsgo] unknown.ts:4:23: effect(anyUnknownInErrorContext): This has unknown in the error channel which is not recommended.",
+        "error: [effect-tsgo] Having an unknown or any error type is not useful. Consider instead using specific error types baked by Data.TaggedError for example.",
+      ],
+    });
   }).pipe(Effect.scoped),
-});
-
-export const rejectsUnknownInTheErrorChannel = Task.make({
-  name: "Effect diagnostics reject an Effect whose error channel is unknown",
-  run: Effect.gen(function* () {
-    const report = yield* diagnose(
-      'import { Effect } from "effect"; const value: unknown = 1; export const failed = Effect.fail(value);',
-    ).pipe(
-      Effect.as(""),
-      Effect.catchTag("ToolExited", (exited) => Effect.succeed(exited.standardOutput)),
-    );
-    expect(report).toContain('"name": "anyUnknownInErrorContext"');
-  }),
-});
-
-export const rejectsEffectTryWithoutCatch = Task.make({
-  name: "Effect diagnostics reject Effect.try and Effect.tryPromise without a catch handler",
-  run: Effect.gen(function* () {
-    const report = yield* diagnose(
-      'import { Effect } from "effect"; export const parsed = Effect.try(() => Number("1")); export const fetched = Effect.tryPromise(() => Promise.resolve(1));',
-    ).pipe(
-      Effect.as(""),
-      Effect.catchTag("ToolExited", (exited) => Effect.succeed(exited.standardOutput)),
-    );
-    expect(
-      report.split("\n").filter((line) => line.includes('"name": "effectTryWithoutCatch"')),
-    ).toHaveLength(EFFECT_TRY_CALLS_WITHOUT_CATCH);
-  }),
-});
-
-export const setsEverySeverityExplicitly = Task.make({
-  name: "Effect diagnostics set the severity of exactly the diagnostics the installed @effect/tsgo schema lists",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const repository = yield* path.fromFileUrl(new URL("../../", import.meta.url));
-    const schema = yield* Schema.decodeEffect(EFFECT_TSGO_SCHEMA)(
-      yield* fileSystem.readFileString(
-        path.join(repository, "node_modules", "@effect", "tsgo", "schema.json"),
-      ),
-    );
-    const listed = Object.keys(
-      schema.definitions.effectLanguageServicePluginDiagnosticSeverityDefinition.properties,
-    );
-    const configured = Object.keys(EFFECT_DIAGNOSTIC_SEVERITY);
-    expect({
-      unconfigured: listed.filter((name) => !configured.includes(name)),
-      unlisted: configured.filter((name) => !listed.includes(name)),
-    }).toEqual({ unconfigured: [], unlisted: [] });
-  }),
 });

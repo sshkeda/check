@@ -1,60 +1,36 @@
 import { Effect, FileSystem, Option, Path, Schema } from "effect";
-import { parseSync } from "oxc-parser";
-import type { ImportNameKind } from "oxc-parser";
 
-import { FORMAT_CONFIG_FILE } from "../../../../../shared/config-file-names.ts";
-import { isWithin } from "../../../../../shared/match-file-names-and-path-prefixes.ts";
-import { SOURCE_DIRECTORY } from "../../../../../shared/test-home-directories.ts";
+import { FILE_KIND_DIRECTORIES } from "../../../../../shared/classify-package-paths.ts";
 import {
-  MODULE_ROOT_DIRECTORIES,
+  PACKAGE_MANIFEST_FILE,
+  FORMAT_CONFIG_FILE,
+} from "../../../../../shared/config-file-names.ts";
+import type { MODULE_REQUEST_KINDS } from "../../../../../shared/module-request-syntax.ts";
+import {
+  PackageManifestFieldInvalid,
+  SourceFileUnparsable,
+} from "../../../../../shared/project-input-errors.ts";
+import type { ModuleRequestUnresolvable } from "../../../../../shared/project-input-errors.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { ProjectModel } from "../../../shared/build-the-project-model.ts";
+import {
   isDeclarationFile,
+  isNamedLikeABunTest,
   isTopLevelScript,
   isRootSupportFile,
-  isUnderTestDirectory,
   isScript,
   moduleDirectoriesAmong,
   packagePathOf,
 } from "../../../shared/classify-files-by-role.ts";
-import { lineNumbersIn, lineOfTheFirstLabel } from "../../../shared/count-the-line-of-an-offset.ts";
-import { listedBinaryFilesOf } from "../../../shared/find-installed-package-binaries.ts";
-import { moduleRequestsIn, URL_REQUESTS } from "../../../shared/find-module-requests.ts";
-import type { MODULE_REQUEST_KINDS } from "../../../shared/find-module-requests.ts";
-import { PACKAGE_MANIFEST_FILE } from "../../../shared/find-named-package-manifests.ts";
-import { existingPackageFiles } from "../../../shared/list-package-files.ts";
-import { rootManifestIn } from "../../../shared/match-granted-patch-files.ts";
-import { isFormatConfigTextRefusedIn } from "../../../shared/parse-config-files-that-import-from-check.ts";
+import { lineOfTheFirstLabel } from "../../../shared/count-the-line-of-an-offset.ts";
 import {
-  BunConfigInvalid,
-  SourceFileUnparsable,
-} from "../../../shared/project-config-and-tool-errors.ts";
-import type { ModuleRequestUnresolvable } from "../../../shared/project-config-and-tool-errors.ts";
-import {
-  checkedSourceFiles,
   CUSTOM_CONDITIONS,
   effectiveCompilerOptions,
 } from "../../../shared/query-the-typescript-project.ts";
-import { resolveModuleRequest } from "../../../shared/resolve-module-requests.ts";
-import { ImportUnresolvableInTheImportBoundaryCheck } from "./export-placement-errors.ts";
 import { packageEntrySourcesAmong } from "./find-package-entry-sources.ts";
 import { makesATaskInItsDefaultExport } from "./recognise-task-default-exports.ts";
 
-export const EVERY_EXPORT = "*";
-export const DEFAULT_EXPORT = "default";
-const BUN_CONFIG_FILE = "bunfig.toml";
-const PRELOADS = Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)]));
-const BUN_CONFIG = Schema.Struct({
-  preload: PRELOADS,
-  test: Schema.optionalKey(Schema.Struct({ preload: PRELOADS })),
-});
-const importedNameOf = (importName: {
-  readonly kind: `${ImportNameKind}`;
-  readonly name: string | null;
-}) => {
-  if (importName.kind === "Default") {
-    return DEFAULT_EXPORT;
-  }
-  return importName.kind === "Name" ? (importName.name ?? DEFAULT_EXPORT) : EVERY_EXPORT;
-};
+const { exportRoots, exportPlacement } = RULE_REGISTRY;
 
 const CURRENT_DIRECTORY_PREFIX = /^\.\//u;
 
@@ -65,7 +41,7 @@ const fromPackageRoot = (importer: string, specifier: string) =>
 
 const failedAlsoInTheImportBoundaryCheck = Effect.mapError(
   (failure: ModuleRequestUnresolvable) =>
-    new ImportUnresolvableInTheImportBoundaryCheck({
+    new exportPlacement.ImportUnresolvableInTheImportBoundaryCheck({
       request: failure.request,
       importingFile: failure.importingFile,
     }),
@@ -73,17 +49,21 @@ const failedAlsoInTheImportBoundaryCheck = Effect.mapError(
 
 const moduleUsesIn = (
   path: string,
-  text: string,
+  {
+    text,
+    parsed,
+    lineAt,
+    moduleRequests,
+  }: Effect.Success<ReturnType<ProjectModel["Service"]["sourceAt"]>>,
   resolve: (
     specifier: string,
   ) => Effect.Effect<
     string | undefined,
     ModuleRequestUnresolvable,
-    Effect.Services<ReturnType<typeof resolveModuleRequest>>
+    Effect.Services<ReturnType<ProjectModel["Service"]["resolveModuleRequest"]>>
   >,
 ) =>
   Effect.gen(function* () {
-    const parsed = parseSync(path, text);
     if (parsed.errors.length > 0) {
       return yield* new SourceFileUnparsable({
         file: path,
@@ -94,67 +74,30 @@ const moduleUsesIn = (
         reason: parsed.errors.map((error) => error.message).join("; "),
       });
     }
-    const lineAt = lineNumbersIn(text);
     const uses: {
       readonly file: string;
       readonly names: readonly string[];
       readonly line: number;
       readonly kind: (typeof MODULE_REQUEST_KINDS)[number];
     }[] = [];
-    for (const declaration of parsed.module.staticImports) {
-      const file = yield* resolve(declaration.moduleRequest.value).pipe(
-        failedAlsoInTheImportBoundaryCheck,
-      );
-      const importsOnlyTypes =
-        declaration.entries.length > 0 && declaration.entries.every((entry) => entry.isType);
-      if (file !== undefined) {
-        uses.push({
-          file,
-          names: declaration.entries.map((entry) => importedNameOf(entry.importName)),
-          line: lineAt(declaration.start),
-          kind: importsOnlyTypes ? "type" : "static",
-        });
-      }
-    }
-    for (const declaration of parsed.module.staticExports) {
-      for (const entry of declaration.entries) {
-        const file =
-          entry.moduleRequest === null
-            ? undefined
-            : yield* resolve(entry.moduleRequest.value).pipe(failedAlsoInTheImportBoundaryCheck);
-        if (file !== undefined) {
-          uses.push({
-            file,
-            names: [
-              entry.importName.kind === "Name"
-                ? (entry.importName.name ?? DEFAULT_EXPORT)
-                : EVERY_EXPORT,
-            ],
-            line: lineAt(entry.start),
-            kind: entry.isType ? "type" : "static",
-          });
-        }
-      }
-    }
-    const { requests } = moduleRequestsIn(parsed);
+    const { requests } = yield* moduleRequests;
     for (const request of requests) {
-      if (request.kind === "static") {
-        continue;
-      }
-      const isSkippedByTheImportBoundaryCheck =
-        request.kind === "build" ||
-        (URL_REQUESTS.has(request.kind) && !isScript(request.specifier));
-      const file = isSkippedByTheImportBoundaryCheck
-        ? yield* resolve(
-            request.kind === "build" ? fromPackageRoot(path, request.specifier) : request.specifier,
-          )
-        : yield* resolve(request.specifier).pipe(failedAlsoInTheImportBoundaryCheck);
+      const specifier =
+        request.base === "package" ? fromPackageRoot(path, request.specifier) : request.specifier;
+      const isSkippedByTheImportBoundaryCheck = exportRoots.skipsBoundaryFailure(
+        request.kind,
+        isScript(request.specifier),
+      );
+      const resolution = resolve(specifier);
+      const file = yield* isSkippedByTheImportBoundaryCheck
+        ? resolution
+        : resolution.pipe(failedAlsoInTheImportBoundaryCheck);
       if (file !== undefined) {
         uses.push({
           file,
-          names: request.kind === "launch" ? [] : [request.namedExport ?? EVERY_EXPORT],
-          line: lineAt(request.start),
-          kind: request.kind,
+          names: request.names,
+          line: lineAt(request.locationStart),
+          kind: request.typeOnly ? "type" : request.kind,
         });
       }
     }
@@ -165,12 +108,13 @@ export const findTheImporterGraph = (projectFile: string) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const project = yield* ProjectModel;
     const packageDirectory = yield* fileSystem.realPath(path.dirname(projectFile));
     const { customConditions = [] } = yield* Schema.decodeEffect(CUSTOM_CONDITIONS)(
       yield* effectiveCompilerOptions(projectFile),
     );
-    const isFormatConfigRefused = yield* isFormatConfigTextRefusedIn(packageDirectory);
-    const paths = (yield* checkedSourceFiles(projectFile)).filter(
+    const { textRefused: isFormatConfigRefused } = yield* project.formatConfigIn(packageDirectory);
+    const paths = (yield* project.checkedSourceFilesFor(projectFile)).filter(
       (file) => !isFormatConfigRefused || file !== FORMAT_CONFIG_FILE,
     );
     const known = new Set(paths);
@@ -179,58 +123,40 @@ export const findTheImporterGraph = (projectFile: string) =>
       return known.has(relative) ? relative : undefined;
     };
     const resolverFor = (importer: string) => (specifier: string) =>
-      resolveModuleRequest({
-        request: specifier,
-        importingFile: path.join(packageDirectory, importer),
-        customConditions,
-        projectDirectory: packageDirectory,
-      }).pipe(
-        Effect.map((resolved) =>
-          resolved === undefined ? undefined : knownPackagePathOf(resolved.file),
-        ),
-      );
-    const files = new Map<string, Effect.Success<ReturnType<typeof moduleUsesIn>>>();
-    for (const file of paths) {
-      const text = yield* fileSystem.readFileString(path.join(packageDirectory, file));
-      files.set(file, yield* moduleUsesIn(file, text, resolverFor(file)));
-    }
-    const runsItsDefaultExport = new Set(
-      [...files].flatMap(([file, { parsed }]) =>
-        makesATaskInItsDefaultExport(parsed) ? [file] : [],
-      ),
-    );
-
-    const trackedPackageFiles = new Set(
-      yield* existingPackageFiles(packageDirectory, [BUN_CONFIG_FILE]),
-    );
-    const readTrackedFile = (name: string) =>
-      trackedPackageFiles.has(name)
-        ? fileSystem.readFileString(path.join(packageDirectory, name)).pipe(Effect.asSome)
-        : Effect.succeedNone;
-    const entrySources = yield* packageEntrySourcesAmong(packageDirectory, paths);
-    const bunConfig = yield* readTrackedFile(BUN_CONFIG_FILE);
-    const bunConfigPath = path.join(packageDirectory, BUN_CONFIG_FILE);
-    const bunOptions = Option.isNone(bunConfig)
-      ? {}
-      : yield* Effect.try({
-          try: () => Bun.TOML.parse(bunConfig.value),
-          catch: (error) => new BunConfigInvalid({ path: bunConfigPath, reason: String(error) }),
-        }).pipe(
-          Effect.flatMap((parsed) =>
-            Schema.decodeEffect(BUN_CONFIG)(parsed).pipe(
-              Effect.mapError(
-                (error) => new BunConfigInvalid({ path: bunConfigPath, reason: error.message }),
-              ),
-            ),
+      project
+        .resolveModuleRequest({
+          request: specifier,
+          importingFile: path.join(packageDirectory, importer),
+          customConditions,
+          projectDirectory: packageDirectory,
+        })
+        .pipe(
+          Effect.map((resolved) =>
+            resolved === undefined ? undefined : knownPackagePathOf(resolved.file),
           ),
         );
-    const preloadedBy = (preloads: (typeof BUN_CONFIG.Type)["preload"]) =>
-      (preloads === undefined ? [] : [preloads].flat()).flatMap((preload) => {
-        const loaded = knownPackagePathOf(path.join(packageDirectory, preload));
-        return loaded === undefined ? [] : [loaded];
-      });
-    const preloaded = preloadedBy(bunOptions.preload);
-    const testPreloaded = preloadedBy(bunOptions.test?.preload);
+    const files = new Map<string, Effect.Success<ReturnType<typeof moduleUsesIn>>>();
+    for (const file of paths) {
+      const source = yield* project.sourceAt(path.join(packageDirectory, file));
+      files.set(file, yield* moduleUsesIn(file, source, resolverFor(file)));
+    }
+    const listedFiles = yield* project.listedFilesIn(path.dirname(projectFile));
+    const manifestFile = path.join(packageDirectory, PACKAGE_MANIFEST_FILE);
+    const manifest = listedFiles.includes(PACKAGE_MANIFEST_FILE)
+      ? yield* project.manifestAt(manifestFile)
+      : undefined;
+    const entrySources = yield* packageEntrySourcesAmong(packageDirectory, paths, manifest);
+    const bunConfigPath = path.join(packageDirectory, exportRoots.bunConfigFile);
+    const bunConfig = listedFiles.includes(exportRoots.bunConfigFile)
+      ? yield* fileSystem.readFileString(bunConfigPath).pipe(Effect.asSome)
+      : Option.none();
+    const bunOptions = Option.isNone(bunConfig)
+      ? {}
+      : yield* exportRoots.decodeBunConfig(bunConfigPath, bunConfig.value);
+    const knownPreload = (preload: string) =>
+      knownPackagePathOf(path.join(packageDirectory, preload));
+    const preloaded = exportRoots.preloadedBy(bunOptions.preload, knownPreload);
+    const testPreloaded = exportRoots.preloadedBy(bunOptions.test?.preload, knownPreload);
 
     const reach = (
       seeds: Iterable<string>,
@@ -251,43 +177,73 @@ export const findTheImporterGraph = (projectFile: string) =>
       }
       return reached;
     };
-    const packageEntries = new Set(entrySources.flatMap(({ started }) => started));
-    const exportsAreReadFromOutside = (file: string) =>
-      packageEntries.has(file) || isTopLevelScript(file) || isRootSupportFile(file);
-    const roots = new Set([
-      ...paths.filter((file) => exportsAreReadFromOutside(file)),
-      ...preloaded,
-      ...testPreloaded,
-    ]);
-    const binaryEntries = [
-      ...listedBinaryFilesOf(
-        yield* rootManifestIn(
-          packageDirectory,
-          yield* existingPackageFiles(packageDirectory, [PACKAGE_MANIFEST_FILE]),
-        ),
-      ),
-    ];
+    const { exportsAreReadFromOutside, roots } = exportRoots.exportsReadFromOutside(
+      paths,
+      entrySources,
+      preloaded,
+      testPreloaded,
+      isTopLevelScript,
+      isRootSupportFile,
+    );
+    const binaryEntries = (
+      manifest === undefined ? [] : [...(yield* Effect.fromResult(manifest.binaryFiles))]
+    ).flatMap((entry) => {
+      const file = knownPackagePathOf(path.resolve(packageDirectory, entry));
+      return file === undefined ? [] : [file];
+    });
+    const listedUnderBin = new Set(binaryEntries);
+    const defaultExportsReadFromOutside = new Set(
+      [...files].flatMap(([file, { parsed }]) => {
+        const hasAnExternalLoader = exportRoots.hasExternalLoader(
+          file,
+          listedUnderBin.has(file),
+          () => makesATaskInItsDefaultExport(parsed),
+        );
+        return hasAnExternalLoader ? [file] : [];
+      }),
+    );
+    const scripts =
+      manifest?.scripts === undefined
+        ? {}
+        : yield* Effect.fromResult(manifest.scripts.decoded).pipe(
+            Effect.mapError(
+              (error) =>
+                new PackageManifestFieldInvalid({
+                  path: manifestFile,
+                  reason: `scripts must contain command strings. ${error.message}`,
+                }),
+            ),
+          );
+    const commandEntries = Object.values(scripts).flatMap((command) => {
+      const file = exportRoots.fileFromCommand(command);
+      const namesAScriptFile = file !== undefined && isScript(file);
+      if (!namesAScriptFile) {
+        return [];
+      }
+      const entry = knownPackagePathOf(path.resolve(packageDirectory, file));
+      return entry === undefined ? [] : [entry];
+    });
+    const runnerSuites = paths.filter((file) => isNamedLikeABunTest(file));
+    const runnerFixtures = reach(runnerSuites, (use) => use.kind !== "type");
     const reachable = reach([
       ...roots,
       ...binaryEntries,
-      ...runsItsDefaultExport,
-      ...[...files.keys()].filter((file) => isDeclarationFile(file) || isUnderTestDirectory(file)),
+      ...commandEntries,
+      ...defaultExportsReadFromOutside,
+      ...exportRoots.otherRoots(paths, isDeclarationFile),
     ]);
     const importers = new Map<string, Set<string>>();
     for (const [importer, parsed] of files) {
       const isCountedImporter = reachable.has(importer);
       for (const use of isCountedImporter ? parsed.uses : []) {
-        const isCountedUse =
-          use.file !== importer &&
-          (!isUnderTestDirectory(importer) || !isWithin(use.file, SOURCE_DIRECTORY));
-        if (isCountedUse) {
+        if (exportRoots.countsUse(importer, use.file)) {
           importers.set(use.file, (importers.get(use.file) ?? new Set()).add(importer));
         }
       }
     }
     const importersOf = (file: string) => [...(importers.get(file) ?? [])];
     const moduleDirectories = new Set([
-      ...MODULE_ROOT_DIRECTORIES,
+      ...Object.values(FILE_KIND_DIRECTORIES),
       ...moduleDirectoriesAmong(paths),
     ]);
     return {
@@ -297,7 +253,8 @@ export const findTheImporterGraph = (projectFile: string) =>
       reach,
       exportsAreReadFromOutside,
       roots,
-      runsItsDefaultExport,
+      defaultExportsReadFromOutside,
+      runnerFixtures,
       binaryEntries,
       reachable,
       moduleDirectories,

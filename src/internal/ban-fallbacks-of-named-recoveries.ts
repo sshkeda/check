@@ -1,5 +1,6 @@
 import type { Context, CreateRule, ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { constantValue, effectModuleOperation } from "./resolve-what-an-expression-imports.ts";
 
 const NAMED_RECOVERY_MODULES = ["Effect", "Stream", "Channel"] as const;
@@ -61,12 +62,7 @@ const hasFallback = (
 };
 
 export const noUnnamedFallbacks = {
-  meta: {
-    type: "problem",
-    messages: {
-      fallback: "{{member}} is given a fallback for failures it does not name",
-    },
-  },
+  meta: RULE_REGISTRY.unnamedFallbacks.meta,
   create(context: Pick<Context, "report" | "sourceCode">) {
     return {
       CallExpression(node) {

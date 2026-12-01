@@ -1,32 +1,9 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const GROUPS = [
-  ["TSArrayType", "TSIndexedAccessType", "TSInferType", "TSTypeReference", "TSQualifiedName"],
-  [
-    "TSAnyKeyword",
-    "TSBigIntKeyword",
-    "TSBooleanKeyword",
-    "TSNeverKeyword",
-    "TSNumberKeyword",
-    "TSObjectKeyword",
-    "TSStringKeyword",
-    "TSSymbolKeyword",
-    "TSThisType",
-    "TSUnknownKeyword",
-    "TSIntrinsicKeyword",
-  ],
-  ["TSTypeOperator", "TSTypeQuery"],
-  ["TSLiteralType", "TSTemplateLiteralType"],
-  ["TSConstructorType", "TSFunctionType"],
-  ["TSImportType"],
-  ["TSConditionalType"],
-  ["TSMappedType", "TSTypeLiteral"],
-  ["TSTupleType"],
-  ["TSIntersectionType"],
-  ["TSUnionType"],
-  ["TSNullKeyword", "TSUndefinedKeyword", "TSVoidKeyword"],
-] as const;
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+
+const { GROUPS } = RULE_REGISTRY.typeConstituents.patterns;
 
 const unparenthesized = (node: ESTree.TSType): ESTree.TSType =>
   node.type === "TSParenthesizedType" ? unparenthesized(node.typeAnnotation) : node;
@@ -40,14 +17,7 @@ const typeParentOf = (
   node.parent.type === "TSParenthesizedType" ? typeParentOf(node.parent) : node.parent;
 
 export const noUnsortedTypeConstituents = defineRule({
-  meta: {
-    type: "suggestion",
-    schema: [],
-    messages: {
-      notSorted: "{{type}} type constituents must be sorted",
-      notSortedNamed: "{{type}} type {{name}} constituents must be sorted",
-    },
-  },
+  meta: RULE_REGISTRY.typeConstituents.meta,
   create(context) {
     const compare = (left: ESTree.TSType, right: ESTree.TSType) => {
       const leftText = context.sourceCode.getText(unparenthesized(left));

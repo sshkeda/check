@@ -1,42 +1,42 @@
 import { Effect, Path } from "effect";
-import type { Cause } from "effect";
 import type { SourceFile } from "typescript/unstable/ast";
 import { isArrayLiteralExpression, isStringLiteralLikeNode } from "typescript/unstable/ast/is";
 import { SignatureKind } from "typescript/unstable/async";
 import type { Checker, Type } from "typescript/unstable/async";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import {
-  CONCURRENT_TYPESCRIPT_REQUESTS,
   nodePosition,
   packageCalleesIn,
   requiredTypeScriptRequest,
   typeMembers,
-  typeScriptRequest,
 } from "../../../shared/query-the-typescript-project.ts";
 import type { openTypeScriptProjects } from "../../../shared/query-the-typescript-project.ts";
+import {
+  CONCURRENT_TYPESCRIPT_REQUESTS,
+  typeScriptRequest,
+} from "../../../shared/request-typescript-facts.ts";
 import { absolutePathOf } from "../../../shared/resolve-absolute-paths.ts";
-import { ErrorMappedToDone, ErrorMappingsRefused } from "./error-mapping-errors.ts";
 
-const DONE_TYPE_ID = "~effect/Cause/Done" satisfies keyof Cause.Done;
-const FAILURE_HANDLER = "onFailure";
-const ERROR_MAPPINGS = new Set(["mapError", "mapErrorEager"]);
-const BOTH_MAPPINGS = new Set(["mapBoth", "mapBothEager"]);
-const RECOVERY_PREFIX = "catch";
-const RESERVED_WORD_SUFFIX = /_$/u;
-const FAILING_TYPE_IDS = ["~effect/Effect", "~effect/Stream"] as const;
-const FAILURE_VARIANCE = "_E";
-const MODULE_OF_DECLARATION_FILE = new Map([
-  ["effect/dist/effect.d.ts", "Effect"],
-  ["effect/dist/stream.d.ts", "Stream"],
-  ["effect/dist/channel.d.ts", "Channel"],
-  ["effect/dist/sink.d.ts", "Sink"],
-]);
+const {
+  doneTypeId: DONE_TYPE_ID,
+  failureHandler: FAILURE_HANDLER,
+  errorMappings: ERROR_MAPPINGS,
+  bothMappings: BOTH_MAPPINGS,
+  recoveryPrefix: RECOVERY_PREFIX,
+  reservedWordSuffix: RESERVED_WORD_SUFFIX,
+  failingTypeIds: FAILING_TYPE_IDS,
+  failureVariance: FAILURE_VARIANCE,
+  moduleOfDeclarationFile: MODULE_OF_DECLARATION_FILE,
+  ErrorMappedToDone,
+  ErrorMappingsRefused,
+} = RULE_REGISTRY.errorMappings;
 
 const canBeDone = (checker: Checker, type: Type) =>
-  typeMembers(type).pipe(
+  typeMembers(checker, type).pipe(
     Effect.flatMap((members) =>
       Effect.forEach(members, (member) =>
-        typeScriptRequest("read the Done type id", () =>
+        typeScriptRequest(checker, "read the Done type id", () =>
           checker.getPropertyOfType(member, DONE_TYPE_ID),
         ),
       ),
@@ -46,11 +46,11 @@ const canBeDone = (checker: Checker, type: Type) =>
 
 const returnsDone = (checker: Checker, mapping: Type) =>
   Effect.gen(function* () {
-    const signatures = yield* typeScriptRequest("read the mapping's signatures", () =>
+    const signatures = yield* typeScriptRequest(checker, "read the mapping's signatures", () =>
       checker.getSignaturesOfType(mapping, SignatureKind.Call),
     );
     const returned = yield* Effect.forEach(signatures, (signature) =>
-      requiredTypeScriptRequest("read the mapping's return type", () =>
+      requiredTypeScriptRequest(checker, "read the mapping's return type", () =>
         checker.getReturnTypeOfSignature(signature),
       ).pipe(Effect.flatMap((type) => canBeDone(checker, type))),
     );
@@ -59,11 +59,11 @@ const returnsDone = (checker: Checker, mapping: Type) =>
 
 const returnedTypesOf = (checker: Checker, callable: Type) =>
   Effect.gen(function* () {
-    const signatures = yield* typeScriptRequest("read the handler's signatures", () =>
+    const signatures = yield* typeScriptRequest(checker, "read the handler's signatures", () =>
       checker.getSignaturesOfType(callable, SignatureKind.Call),
     );
     return yield* Effect.forEach(signatures, (signature) =>
-      requiredTypeScriptRequest("read the handler's return type", () =>
+      requiredTypeScriptRequest(checker, "read the handler's return type", () =>
         checker.getReturnTypeOfSignature(signature),
       ),
     );
@@ -72,7 +72,7 @@ const returnedTypesOf = (checker: Checker, callable: Type) =>
 const failureTypesOf = (checker: Checker, failing: Type) =>
   Effect.gen(function* () {
     const variances = yield* Effect.forEach(FAILING_TYPE_IDS, (typeId) =>
-      typeScriptRequest("read the variance of a failing type", () =>
+      typeScriptRequest(checker, "read the variance of a failing type", () =>
         checker.getPropertyOfType(failing, typeId),
       ),
     );
@@ -80,17 +80,21 @@ const failureTypesOf = (checker: Checker, failing: Type) =>
       variances.filter((variance) => variance !== undefined),
       (variance) =>
         Effect.gen(function* () {
-          const varianceType = yield* requiredTypeScriptRequest("read a variance's type", () =>
-            checker.getTypeOfSymbol(variance),
+          const varianceType = yield* requiredTypeScriptRequest(
+            checker,
+            "read a variance's type",
+            () => checker.getTypeOfSymbol(variance),
           );
-          const failure = yield* typeScriptRequest("read the failure variance", () =>
+          const failure = yield* typeScriptRequest(checker, "read the failure variance", () =>
             checker.getPropertyOfType(varianceType, FAILURE_VARIANCE),
           );
           if (failure === undefined) {
             return [];
           }
-          const failureType = yield* requiredTypeScriptRequest("read the failure type", () =>
-            checker.getTypeOfSymbol(failure),
+          const failureType = yield* requiredTypeScriptRequest(
+            checker,
+            "read the failure type",
+            () => checker.getTypeOfSymbol(failure),
           );
           return yield* returnedTypesOf(checker, failureType);
         }),
@@ -101,7 +105,7 @@ const failureTypesOf = (checker: Checker, failing: Type) =>
 const recoveryCanFailWithDone = (checker: Checker, handler: Type) =>
   Effect.gen(function* () {
     const recovered = (yield* returnedTypesOf(checker, handler)).map((returned) =>
-      typeMembers(returned),
+      typeMembers(checker, returned),
     );
     const failing = (yield* Effect.all(recovered)).flat();
     const failures = (yield* Effect.forEach(failing, (type) =>
@@ -113,11 +117,11 @@ const recoveryCanFailWithDone = (checker: Checker, handler: Type) =>
 
 const handlersIn = (checker: Checker, argument: Type) =>
   Effect.gen(function* () {
-    const properties = yield* typeScriptRequest("read the handlers of an object", () =>
+    const properties = yield* typeScriptRequest(checker, "read the handlers of an object", () =>
       checker.getPropertiesOfType(argument),
     );
     const handlers = yield* Effect.forEach(properties, (property) =>
-      typeScriptRequest("read a handler's type", () => checker.getTypeOfSymbol(property)),
+      typeScriptRequest(checker, "read a handler's type", () => checker.getTypeOfSymbol(property)),
     );
     return [argument, ...handlers.filter((handler) => handler !== undefined)];
   });
@@ -136,12 +140,12 @@ const failureMappingOf = (checker: Checker, argument: Type, name: string) =>
     if (!BOTH_MAPPINGS.has(name)) {
       return argument;
     }
-    const handler = yield* typeScriptRequest("read the onFailure handler", () =>
+    const handler = yield* typeScriptRequest(checker, "read the onFailure handler", () =>
       checker.getPropertyOfType(argument, FAILURE_HANDLER),
     );
     return handler === undefined
       ? undefined
-      : yield* typeScriptRequest("read the onFailure handler's type", () =>
+      : yield* typeScriptRequest(checker, "read the onFailure handler's type", () =>
           checker.getTypeOfSymbol(handler),
         );
   });
@@ -181,11 +185,13 @@ const fileViolations = (
       mappings,
       ({ call, mapping, handlers, name, operation }) =>
         Effect.gen(function* () {
-          const argument = yield* typeScriptRequest("read the mapping's type", () =>
+          const argument = yield* typeScriptRequest(checker, "read the mapping's type", () =>
             checker.getTypeAtLocation(mapping),
           );
-          const handlerTypes = yield* typeScriptRequest("read the recovery handlers' types", () =>
-            checker.getTypeAtLocation(handlers),
+          const handlerTypes = yield* typeScriptRequest(
+            checker,
+            "read the recovery handlers' types",
+            () => checker.getTypeAtLocation(handlers),
           );
           const failureMapping =
             argument === undefined ? undefined : yield* failureMappingOf(checker, argument, name);
@@ -220,7 +226,7 @@ export const findErrorMappingsToDone = <OpeningError, OpeningRequirement>(
   Effect.gen(function* () {
     const path = yield* Path.Path;
     const projectDirectory = path.dirname(yield* absolutePathOf(projectFile));
-    const violations: ErrorMappedToDone[] = [];
+    const violations: InstanceType<typeof ErrorMappedToDone>[] = [];
     for (const { checker, sourceFiles } of yield* openedProjects) {
       for (const { sourceFile, displayName } of sourceFiles) {
         violations.push(

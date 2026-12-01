@@ -1,16 +1,13 @@
 import type { Context, CreateRule, ESTree } from "@oxlint/plugins";
 
-import { SCHEDULE_MESSAGES } from "../shared/lint-rule-messages-and-patterns.ts";
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { scheduleVisitors } from "./ban-timer-schedules-without-deadlines.ts";
 import { effectModuleReference } from "./resolve-what-an-expression-imports.ts";
 
 const TIMEOUT = "timeout";
 
 export const noTestTimeouts = {
-  meta: {
-    type: "problem",
-    messages: { ...SCHEDULE_MESSAGES, timeout: "{{usage}} sets a deadline inside a test" },
-  },
+  meta: RULE_REGISTRY.testTimeouts.meta,
   create(context: Pick<Context, "report" | "sourceCode">) {
     const schedules = scheduleVisitors({ context, timedSchedules: "banned" });
     const reportEffectTimeout = (node: ESTree.Node) => {

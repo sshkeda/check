@@ -1,21 +1,30 @@
 import { Effect, FileSystem, Path, Ref } from "effect";
 
-import { inEachPackage } from "../../../shared/check-each-nested-package.ts";
-import { PACKAGE_MANIFEST_FILE } from "../../../shared/find-named-package-manifests.ts";
-import { isFormatConfigTextRefusedIn } from "../../../shared/parse-config-files-that-import-from-check.ts";
-import { quietToolFailure } from "../../../shared/print-failures-and-keep-detail-in-the-trace.ts";
-import { TYPESCRIPT_PROJECT_FILE } from "../../../shared/query-the-typescript-project.ts";
+import {
+  FORMAT_CONFIG_FILE,
+  PACKAGE_MANIFEST_FILE,
+} from "../../../../../shared/config-file-names.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { ProjectModel } from "../../../shared/build-the-project-model.ts";
+import { inEachPackage, packageDirectoriesIn } from "../../../shared/check-each-nested-package.ts";
+import { TYPESCRIPT_PROJECT_FILE } from "../../../shared/load-typescript-project.ts";
+import {
+  quietToolFailure,
+  quietViolations,
+} from "../../../shared/print-failures-and-keep-detail-in-the-trace.ts";
 import { absolutePathOf } from "../../../shared/resolve-absolute-paths.ts";
 import { runTool } from "../../../shared/run-tools-and-decode-their-reports.ts";
 import { formatting } from "../../format-with-bun-fmt/index.ts";
-import { typeCheckReport } from "./read-bun-check-output.ts";
+import { bunCheckLinesWithoutRecap, typeCheckReport } from "./read-bun-check-output.ts";
+
+const { check: TYPE_CHECK, argumentsFor: bunCheckArguments } = RULE_REGISTRY.bunTypeCheck;
 
 const BUN = "bun";
 const EMPTY_PACKAGE_MANIFEST = "{}\n";
 
 const typeCheckRun = (
   directory: string,
-  isFormatConfigRefused: boolean,
+  refusedFormatConfigs: readonly string[],
   leaveToTheFormatCheck: Effect.Effect<void>,
 ) =>
   Effect.gen(function* () {
@@ -29,42 +38,64 @@ const typeCheckRun = (
     yield* runTool(
       BUN,
       BUN,
-      [
-        "check",
-        "--project",
-        TYPESCRIPT_PROJECT_FILE,
-        "--no-pretty",
-        "--all",
-        "--build",
-        `--cwd=${yield* absolutePathOf(directory)}`,
-      ],
+      bunCheckArguments(TYPESCRIPT_PROJECT_FILE, yield* absolutePathOf(directory)),
       directoryWithoutPackageScripts,
     ).pipe(
-      Effect.catchTag("ToolExited", (exited) =>
-        typeCheckReport(exited.standardOutput, isFormatConfigRefused)
-          .reportsOnlyWhatTheFormatCheckReports
+      Effect.catchTag("ToolExited", (exited) => {
+        const report = typeCheckReport(exited.standardOutput, refusedFormatConfigs);
+        const leftToTheFormatCheck = report.leavesToTheFormatCheck
           ? leaveToTheFormatCheck
-          : Effect.fail(exited),
-      ),
+          : Effect.void;
+        return report.reportsOnlyWhatTheFormatCheckReports
+          ? leftToTheFormatCheck
+          : leftToTheFormatCheck.pipe(Effect.andThen(Effect.fail(exited)));
+      }),
     );
   }).pipe(
     Effect.scoped,
-    quietToolFailure("type-check", (exited) =>
-      Effect.succeed(typeCheckReport(exited.standardOutput, isFormatConfigRefused)),
+    quietToolFailure(
+      TYPE_CHECK,
+      (exited) => Effect.succeed(typeCheckReport(exited.standardOutput, refusedFormatConfigs)),
+      (exited) => bunCheckLinesWithoutRecap(exited.standardError).join("\n"),
     ),
   );
 
+const refusedFormatConfigsIn = (directory: string) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const project = yield* ProjectModel;
+    return yield* Effect.filter(
+      (yield* packageDirectoriesIn(directory)).map((packageDirectory) =>
+        path.join(packageDirectory, FORMAT_CONFIG_FILE),
+      ),
+      (formatConfig) =>
+        Effect.flatMap(
+          project.formatConfigIn(path.join(directory, path.dirname(formatConfig))),
+          ({ refused }) => refused,
+        ),
+      { concurrency: "unbounded" },
+    );
+  }).pipe(quietViolations(TYPE_CHECK));
+
 const checkTypesWithBunCheckIn = (directory: string, leaveToTheFormatCheck: Effect.Effect<void>) =>
-  Effect.flatMap(isFormatConfigTextRefusedIn(directory), (isFormatConfigRefused) =>
-    typeCheckRun(directory, isFormatConfigRefused, leaveToTheFormatCheck),
+  Effect.flatMap(refusedFormatConfigsIn(directory), (refusedFormatConfigs) =>
+    typeCheckRun(directory, refusedFormatConfigs, leaveToTheFormatCheck),
   );
 
 export const typesCheckedInEachPackage = Effect.gen(function* () {
   const isLeftToTheFormatCheck = yield* Ref.make(false);
-  yield* inEachPackage("type-check", (packageDirectory) =>
+  const typeChecked = yield* inEachPackage(TYPE_CHECK, (packageDirectory) =>
     checkTypesWithBunCheckIn(packageDirectory, Ref.set(isLeftToTheFormatCheck, true)),
+  ).pipe(
+    Effect.as(Effect.void),
+    Effect.catchTag("ReportedErrors", (reported) => Effect.succeed(Effect.fail(reported))),
   );
-  if (yield* Ref.get(isLeftToTheFormatCheck)) {
-    yield* formatting;
-  }
+  const formatChecked = (yield* Ref.get(isLeftToTheFormatCheck))
+    ? yield* formatting.pipe(
+        Effect.as(Effect.void),
+        Effect.catchTag("AwaitedTaskFailed", (failed) => Effect.succeed(Effect.fail(failed))),
+      )
+    : Effect.void;
+  yield* typeChecked;
+  yield* formatChecked;
 });

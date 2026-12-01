@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { effectModuleReference } from "./resolve-what-an-expression-imports.ts";
 
 const bindingNamesOf = (pattern: ESTree.Node): readonly string[] => {
@@ -22,12 +23,7 @@ const bindingNamesOf = (pattern: ESTree.Node): readonly string[] => {
 };
 
 export const noLet = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      reassignable: "let declares {{names}}, which can be reassigned",
-    },
-  },
+  meta: RULE_REGISTRY.letBindings.meta,
   create(context) {
     return {
       VariableDeclaration(node) {
@@ -50,15 +46,14 @@ export const noLet = defineRule({
 });
 
 export const noMutableRef = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      boxedVariable: "{{usage}} keeps a reassignable value in a synchronous box",
-    },
-  },
+  meta: RULE_REGISTRY.mutableRef.meta,
   create(context) {
     const reportMutableRef = (node: ESTree.Node) => {
-      const usage = effectModuleReference(node, context.sourceCode, "MutableRef");
+      const usage = effectModuleReference(
+        node,
+        context.sourceCode,
+        RULE_REGISTRY.mutableRef.module,
+      );
       if (usage !== undefined) {
         context.report({ node, messageId: "boxedVariable", data: { usage } });
       }

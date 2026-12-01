@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   importedExpression,
   isGlobalReference,
@@ -9,22 +10,8 @@ import {
   typeNameRoot,
 } from "./resolve-what-an-expression-imports.ts";
 
-const FAILING_TYPES = new Set([
-  "Effect.Effect",
-  "Effect.fn.Return",
-  "Effect.gen.Return",
-  "Exit.Exit",
-  "Stream.Stream",
-  "Layer.Layer",
-]);
-
-const FAILURE_TYPE_ARGUMENT = 1;
-
-const GLOBAL_ERROR = "Error";
-
-const GLOBAL_OBJECT = "globalThis";
-
-const UNNAMED = "this type";
+const { FAILING_TYPES, FAILURE_TYPE_ARGUMENT, GLOBAL_ERROR, GLOBAL_OBJECT, UNNAMED } =
+  RULE_REGISTRY.plainErrorFailures.patterns;
 
 const effectModulePath = (module: string) => {
   if (module === "effect") {
@@ -110,12 +97,7 @@ const enclosingName = (node: ESTree.Node): string => {
 };
 
 export const noPlainErrorFailures = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      plainError: "{{name}} fails with Error",
-    },
-  },
+  meta: RULE_REGISTRY.plainErrorFailures.meta,
   create(context) {
     return {
       TSTypeReference(reference) {

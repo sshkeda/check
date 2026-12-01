@@ -8,19 +8,25 @@ import {
 import { isErrorType, SignatureKind, TypeFlags } from "typescript/unstable/async";
 import type { Checker, Type } from "typescript/unstable/async";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import {
   callsIn,
-  CONCURRENT_TYPESCRIPT_REQUESTS,
   nodePosition,
   typeMembers,
-  typeScriptRequest,
 } from "../../../shared/query-the-typescript-project.ts";
 import type { openTypeScriptProjects } from "../../../shared/query-the-typescript-project.ts";
 import { withoutWrappers } from "../../../shared/read-piped-steps-through-wrappers.ts";
-import { PromiseChained, PromiseChainsRefused } from "./promise-chain-errors.ts";
+import {
+  CONCURRENT_TYPESCRIPT_REQUESTS,
+  typeScriptRequest,
+} from "../../../shared/request-typescript-facts.ts";
 
-const THEN = "then";
-const CHAINING_METHODS: ReadonlySet<string> = new Set([THEN, "catch", "finally"]);
+const {
+  thenMethod: THEN,
+  methods: CHAINING_METHODS,
+  PromiseChained,
+  PromiseChainsRefused,
+} = RULE_REGISTRY.promiseChains;
 
 const memberCalledBy = (callee: Node) => {
   if (isPropertyAccessExpression(callee)) {
@@ -37,9 +43,9 @@ const memberCalledBy = (callee: Node) => {
   };
 };
 
-const chainingMethodOf = (keyType: Type | undefined) =>
+const chainingMethodOf = (checker: Checker, keyType: Type | undefined) =>
   Effect.gen(function* () {
-    const members = keyType === undefined ? [] : yield* typeMembers(keyType);
+    const members = keyType === undefined ? [] : yield* typeMembers(checker, keyType);
     const methods = members.flatMap((member) => {
       const isChainingMethodName =
         member.isStringLiteralType() && CHAINING_METHODS.has(member.value);
@@ -57,8 +63,10 @@ const withComputedMethods = (checker: Checker, members: ReturnType<typeof chaine
     if (computed.length === 0) {
       return named;
     }
-    const keyTypes = yield* typeScriptRequest("read the types of computed member keys", () =>
-      checker.getTypeAtLocation(computed.map(({ key }) => key)),
+    const keyTypes = yield* typeScriptRequest(
+      checker,
+      "read the types of computed member keys",
+      () => checker.getTypeAtLocation(computed.map(({ key }) => key)),
     );
     const distinctKeyTypes = [
       ...new Map(
@@ -68,7 +76,7 @@ const withComputedMethods = (checker: Checker, members: ReturnType<typeof chaine
       ).values(),
     ];
     const distinctMethods = yield* Effect.forEach(distinctKeyTypes, (keyType) =>
-      chainingMethodOf(keyType),
+      chainingMethodOf(checker, keyType),
     );
     const methodOfKeyType = new Map(
       distinctKeyTypes.map((keyType, index) => [keyType.id, distinctMethods[index]] as const),
@@ -85,18 +93,18 @@ const withComputedMethods = (checker: Checker, members: ReturnType<typeof chaine
 
 const hasCallableThen = (checker: Checker, member: Type) =>
   Effect.gen(function* () {
-    const thenProperty = yield* typeScriptRequest("read a then property", () =>
+    const thenProperty = yield* typeScriptRequest(checker, "read a then property", () =>
       checker.getPropertyOfType(member, THEN),
     );
     if (thenProperty === undefined) {
       return false;
     }
-    const thenType = yield* typeScriptRequest("read the type of a then property", () =>
+    const thenType = yield* typeScriptRequest(checker, "read the type of a then property", () =>
       checker.getTypeOfSymbol(thenProperty),
     );
-    const thenTypes = thenType === undefined ? [] : yield* typeMembers(thenType);
+    const thenTypes = thenType === undefined ? [] : yield* typeMembers(checker, thenType);
     const signatures = yield* Effect.forEach(thenTypes, (thenMember) =>
-      typeScriptRequest("read the signatures of a then property", () =>
+      typeScriptRequest(checker, "read the signatures of a then property", () =>
         checker.getSignaturesOfType(thenMember, SignatureKind.Call),
       ),
     );
@@ -109,10 +117,10 @@ const isThenable = (checker: Checker, receiver: Type) =>
     if (isUnknown) {
       return false;
     }
-    const apparent = yield* typeScriptRequest("read the apparent type of a receiver", () =>
+    const apparent = yield* typeScriptRequest(checker, "read the apparent type of a receiver", () =>
       checker.getApparentType(receiver),
     );
-    const members = apparent === undefined ? [] : yield* typeMembers(apparent);
+    const members = apparent === undefined ? [] : yield* typeMembers(checker, apparent);
     const thenables = yield* Effect.forEach(members, (member) => hasCallableThen(checker, member));
     return thenables.some(Boolean);
   });
@@ -142,7 +150,7 @@ const projectViolations = (
           const types =
             chained.length === 0
               ? []
-              : yield* typeScriptRequest("read the types of chained receivers", () =>
+              : yield* typeScriptRequest(checker, "read the types of chained receivers", () =>
                   checker.getTypeAtLocation(chained.map(({ receiver }) => receiver)),
                 );
           return { sourceFile, displayName, chained, types };

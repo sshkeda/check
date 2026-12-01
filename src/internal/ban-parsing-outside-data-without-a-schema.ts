@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   effectModuleOperation,
   effectModuleReference,
@@ -16,31 +17,20 @@ import {
   staticKeyName,
 } from "./resolve-what-an-expression-imports.ts";
 
-export const NUMBER_PARSERS = new Set(["parseInt", "parseFloat"]);
-const RADIX_PARSER = "parseInt";
-const SCHEMA_DECODED_RADIX = 10;
-const SMALLEST_RADIX = 2;
-const LARGEST_RADIX = 36;
-const UNCHECKED_SCHEMAS = new Set(["Schema.Any"]);
-const JSON_BODY_READ = "json";
-const PROMISE_OPERATIONS = new Set(["promise", "tryPromise"]);
-const PROMISE_THUNK_KEY = "try";
-const PIPE = "pipe";
-const FLAT_MAP_OPERATION = "flatMap";
-const SCHEMA_DECODERS = new Set([
-  "decodeEffect",
-  "decodeExit",
-  "decodeOption",
-  "decodePromise",
-  "decodeResult",
-  "decodeSync",
-  "decodeUnknownEffect",
-  "decodeUnknownExit",
-  "decodeUnknownOption",
-  "decodeUnknownPromise",
-  "decodeUnknownResult",
-  "decodeUnknownSync",
-]);
+const {
+  NUMBER_PARSERS,
+  RADIX_PARSER,
+  SCHEMA_DECODED_RADIX,
+  SMALLEST_RADIX,
+  LARGEST_RADIX,
+  UNCHECKED_SCHEMAS,
+  JSON_BODY_READ,
+  PROMISE_OPERATIONS,
+  PROMISE_THUNK_KEY,
+  PIPE,
+  FLAT_MAP_OPERATION,
+  SCHEMA_DECODERS,
+} = RULE_REGISTRY.uncheckedParsing.patterns;
 
 const localDefinition = (node: ESTree.Node, sourceCode: SourceCode) => {
   const variable = resolvedVariable(node, sourceCode);
@@ -235,14 +225,7 @@ const isDecodedOrBoundAsUnknownRightAway = (
 };
 
 export const noUncheckedParsing = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      jsonBody: "json() parses JSON without a Schema",
-      numberParse: "{{usage}} parses a number without a Schema",
-      uncheckedSchema: "{{usage}} accepts any value without a check",
-    },
-  },
+  meta: RULE_REGISTRY.uncheckedParsing.meta,
   create(context) {
     const { sourceCode } = context;
     const reportUncheckedSchema = (node: ESTree.Node) => {
