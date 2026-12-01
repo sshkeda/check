@@ -3,75 +3,91 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect } from "effect";
 
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { makeProject as makeProjectWith } from "../shared/checked-project.ts";
-import { oxlintBinary } from "../shared/oxlint-binary.ts";
-import { ruleTestWith } from "../shared/rule-test.ts";
+import { checkOutput } from "../shared/check-output.ts";
 
-const ruleTest = ruleTestWith(({ reported, expected }) => {
-  expect(reported).toMatchObject(expected);
-});
-
-const makeProject = makeProjectWith.bind(undefined, REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT);
-
-const lintOutput = (source: string) =>
-  Effect.gen(function* () {
-    const { directory } = yield* makeProject({ "main.ts": source });
-    return yield* Task.exec(
-      "bun",
-      [yield* oxlintBinary, "--config", "oxlint.config.ts", "--format", "agent", "main.ts"],
-      {
-        cwd: directory,
-      },
-    ).pipe(
-      Effect.as(""),
-      Effect.catchTag("CommandFailed", (failure) =>
-        Effect.succeed(`${failure.standardOutput}${failure.standardError}`),
-      ),
-    );
-  }).pipe(Effect.scoped);
-
-export const requireFormsAreRefused = Task.make({
-  name: "import = require, require() and import.meta.require cannot reach banned modules",
+export const moduleEscapesAreRefused = Task.make({
+  name: "check reports require and global self escapes with or without a dynamic import grant",
   run: Effect.gen(function* () {
-    const output = yield* lintOutput(`import childProcess = require("node:child_process");
+    const output = yield* checkOutput({
+      selectors: ["oxlint"],
+      files: {
+        "oxlint.config.ts": `import { lintConfig } from "@sshkeda/check";
+
+export default lintConfig({
+  "src/granted.ts": { permissions: ["importsDynamically"] },
+});
+`,
+        "src/require-forms.ts": `import childProcess = require("node:child_process");
 const fileSystem = require("node:fs");
 export const loaded = [childProcess, fileSystem, import.meta.require("bun")];
-`);
-    expect(output).toContain("main.ts:1:1: error typescript(no-require-imports)");
-    expect(output).toContain("main.ts:2:20: error typescript(no-require-imports)");
-    expect(output).toContain(
-      "main.ts:3:50: error sshkeda(no-dynamic-import): import.meta.require loads code in a way no file may",
-    );
-  }),
-});
-
-export const importMetaRequireNeedsDynamicImports = Task.make({
-  name: "import.meta.require is refused in every file, even one granted importsDynamically",
-  run: ruleTest("no-dynamic-import", {
-    valid: ["import.meta.url;", "import.meta.resolve;"],
-    invalid: ['import.meta.require("node:fs");', 'import.meta["require"]("bun");'].flatMap(
-      (code) => [
-        { code, errors: [{ messageId: "bannedEvenWhenGranted" }] },
-        {
-          code,
-          options: [{ bans: "onlyThoseNoGrantLifts" }],
-          errors: [{ messageId: "bannedEvenWhenGranted" }],
-        },
-      ],
-    ),
-  }),
-});
-
-export const selfIsRefusedLikeGlobalThis = Task.make({
-  name: "self is refused like globalThis, so self.Bun and self.process reach nothing, and a shorthand { self } is reported once",
-  run: Effect.gen(function* () {
-    const output = yield* lintOutput(`export const spawned = () => self.Bun.spawn(["git"]);
+`,
+        "src/granted.ts": `import.meta.require("node:fs");
+import.meta["require"]("bun");
+`,
+        "src/ungranted.ts": `import.meta.require("node:fs");
+import.meta["require"]("bun");
+`,
+        "src/self.ts": `export const spawned = () => self.Bun.spawn(["git"]);
 export const home = self.process.env.HOME;
 export const shorthand = { self };
-`);
-    expect(output).toContain("main.ts:1:30: error sshkeda(no-global-object): global self is used");
-    expect(output).toContain("main.ts:2:21: error sshkeda(no-global-object): global self is used");
-    expect(output.match(/main\.ts:3:\d+: error sshkeda\(no-global-object\)/gu)?.length).toBe(1);
+`,
+        "src/unused-metadata.ts": "import.meta.url;\nimport.meta.resolve;\n",
+      },
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "lint-config": "passed",
+        oxlint: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] src/granted.ts:1:1: sshkeda(no-dynamic-import): import.meta.require loads code in a way no file may; use import() in a file allowed importsDynamically",
+        "error: [oxlint] src/granted.ts:1:1: sshkeda(no-dynamic-import): this file is granted importsDynamically, but uses nothing importsDynamically allows",
+        "error: [oxlint] src/granted.ts:2:1: sshkeda(no-dynamic-import): import.meta.require loads code in a way no file may; use import() in a file allowed importsDynamically",
+        'error: [oxlint] src/granted.ts:2:13: typescript(dot-notation): ["require"] is better written in dot notation.',
+        "error: [oxlint] src/require-forms.ts:1:1: import(newline-after-import): Expected 1 empty line after import statement not followed by another import.",
+        'error: [oxlint] src/require-forms.ts:1:1: typescript(no-require-imports): Expected "import" statement instead of "require" call',
+        "error: [oxlint] src/require-forms.ts:2:1: import(newline-after-import): Expected 1 empty line after require statement not followed by another require.",
+        "error: [oxlint] src/require-forms.ts:2:7: typescript(no-unsafe-assignment): Unsafe assignment of an any value.",
+        'error: [oxlint] src/require-forms.ts:2:20: typescript(no-require-imports): Expected "import" statement instead of "require" call',
+        "error: [oxlint] src/require-forms.ts:3:50: sshkeda(no-dynamic-import): import.meta.require loads code in a way no file may; use import() in a file allowed importsDynamically",
+        "error: [oxlint] src/self.ts:1:30: sshkeda(no-global-object): global self is used",
+        "error: [oxlint] src/self.ts:2:21: sshkeda(no-global-object): global self is used",
+        "error: [oxlint] src/self.ts:3:28: sshkeda(no-global-object): global self is used",
+        "error: [oxlint] src/ungranted.ts:1:1: sshkeda(no-dynamic-import): import.meta.require loads code in a way no file may; use import() in a file allowed importsDynamically",
+        "error: [oxlint] src/ungranted.ts:2:1: sshkeda(no-dynamic-import): import.meta.require loads code in a way no file may; use import() in a file allowed importsDynamically",
+        'error: [oxlint] src/ungranted.ts:2:13: typescript(dot-notation): ["require"] is better written in dot notation.',
+        "error: [oxlint] src/unused-metadata.ts:1:1: eslint(no-unused-expressions): Expected expression to be used",
+        "error: [oxlint] src/unused-metadata.ts:2:1: eslint(no-unused-expressions): Expected expression to be used",
+        "error: [oxlint] src/unused-metadata.ts:2:13: typescript(unbound-method): Avoid referencing unbound methods which may cause unintentional scoping of `this`.",
+      ],
+    });
+  }),
+});
+
+export const otherImportMetadataIsAllowed = Task.make({
+  name: "check accepts access to import.meta.url and import.meta.resolve",
+  run: Effect.gen(function* () {
+    const output = yield* checkOutput({
+      selectors: ["oxlint"],
+      files: {
+        "src/allowed.ts": `export const moduleUrl = import.meta.url;
+export const resolve = () => import.meta.resolve("./allowed.ts");
+`,
+      },
+    });
+    expect(output).toEqual({
+      status: 0,
+      tasks: {
+        "lint-config": "passed",
+        oxlint: "passed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [],
+    });
   }),
 });

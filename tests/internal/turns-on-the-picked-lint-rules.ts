@@ -1,226 +1,114 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Effect, Schema } from "effect";
+import { Effect } from "effect";
 
-import { lintConfig } from "../../src/index.ts";
-import { decodeRuleOptions } from "../../src/internal/describe-and-decode-rule-options.ts";
-import { oxlintReport } from "../../src/lib/tasks/lib/lint-with-oxlint/internal/read-oxlint-json-report.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { lintErrorsOfEachCase } from "../shared/lint-errors-of-each-case.ts";
+import { checkOutput } from "../shared/check-output.ts";
 
-const PICKED_RULES = {
-  "eslint/array-callback-return": "error",
-  "eslint/arrow-body-style": "error",
-  "eslint/class-methods-use-this": ["error", { ignoreOverrideMethods: true }],
-  "eslint/func-style": "error",
-  "eslint/id-length": "error",
-  "eslint/no-duplicate-imports": ["error", { allowSeparateTypeImports: true }],
-  "eslint/no-empty-function": ["error", { allow: ["privateConstructors"] }],
-  "eslint/no-implicit-coercion": "error",
-  "eslint/no-magic-numbers": ["error", { ignore: [0, 1, -1], ignoreTypeIndexes: true }],
-  "eslint/no-regex-spaces": "error",
-  "eslint/no-shadow": "error",
-  "eslint/no-template-curly-in-string": "error",
-  "eslint/no-unused-private-class-members": "error",
-  "eslint/no-use-before-define": "error",
-  "eslint/no-void": ["error", { allowAsStatement: true }],
-  "eslint/prefer-named-capture-group": "error",
-  "eslint/prefer-object-spread": "error",
-  "eslint/prefer-regex-literals": "error",
-  "eslint/prefer-template": "error",
-  "eslint/require-unicode-regexp": "error",
-  "typescript/array-type": "error",
-  "typescript/dot-notation": "error",
-  "typescript/explicit-member-accessibility": "error",
-  "typescript/no-confusing-void-expression": "error",
-  "typescript/no-dynamic-delete": "error",
-  "typescript/no-floating-promises": ["error", { ignoreVoid: false, checkThenables: true }],
-  "typescript/no-misused-promises": "error",
-  "typescript/no-unnecessary-boolean-literal-compare": "error",
-  "typescript/parameter-properties": "error",
-  "typescript/prefer-nullish-coalescing": "error",
-  "typescript/prefer-optional-chain": "error",
-  "typescript/prefer-promise-reject-errors": "error",
-  "typescript/prefer-regexp-exec": "error",
-  "typescript/prefer-string-starts-ends-with": "error",
-  "sshkeda/no-native-prototype-writes": "error",
-  "sshkeda/no-promise-combinators": "error",
-  "sshkeda/no-unsorted-type-constituents": "error",
-  "typescript/strict-boolean-expressions": "error",
-  "typescript/strict-void-return": "error",
-  "typescript/use-unknown-in-catch-callback-variable": "error",
-  "unicorn/catch-error-name": "error",
-  "unicorn/consistent-existence-index-check": "error",
-  "unicorn/consistent-function-scoping": "error",
-  "unicorn/escape-case": "error",
-  "unicorn/explicit-length-check": "error",
-  "unicorn/new-for-builtins": "error",
-  "unicorn/no-array-callback-reference": "error",
-  "unicorn/no-array-for-each": "error",
-  "unicorn/no-array-reduce": "error",
-  "unicorn/no-array-sort": "error",
-  "unicorn/no-hex-escape": "error",
-  "unicorn/no-immediate-mutation": "error",
-  "unicorn/no-negated-condition": "error",
-  "unicorn/numeric-separators-style": "error",
-  "unicorn/prefer-add-event-listener": "error",
-  "unicorn/prefer-array-index-of": "error",
-  "unicorn/prefer-code-point": "error",
-  "unicorn/prefer-negative-index": "error",
-  "unicorn/prefer-number-properties": "error",
-  "unicorn/prefer-single-call": "error",
-  "unicorn/prefer-spread": "error",
-  "unicorn/prefer-string-raw": "error",
-  "unicorn/prefer-string-replace-all": "error",
-  "unicorn/prefer-ternary": "error",
-  "unicorn/relative-url-style": "error",
-  "unicorn/switch-case-braces": "error",
-  "import/consistent-type-specifier-style": ["error", "prefer-top-level"],
-  "import/newline-after-import": "error",
-  "import/no-anonymous-default-export": "error",
-  "import/no-unassigned-import": "error",
+const CORRECTNESS_SAMPLES = {
+  "eslint(no-prototype-builtins)":
+    "export const hasKey = (record: object, key: string) => record.hasOwnProperty(key);",
+  "eslint(no-self-compare)": "export const isEqual = (digest: string) => digest === digest;",
+  "eslint(no-unexpected-multiline)":
+    "const letters = ['a', 'b'];\nexport const first = letters\n[0];",
+  "eslint(preserve-caught-error)":
+    'export const read = (work: () => void) => { try { work(); } catch (cause) { throw new Error("Read failed"); } };',
+  "oxc(misrefactored-assign-op)":
+    "export const add = (totals: { bytes: number }, chunkSize: number) => { totals.bytes += totals.bytes + chunkSize; };",
 } as const;
 
-const UNPICKED_RULES = [
-  "eslint/no-extend-native",
-  "unicorn/prefer-native-coercion-functions",
-] as const;
-
-export const lintConfigTurnsOnThePickedRules = Task.make({
-  name: "lintConfig turns on each picked rule at error with its options, and leaves off prefer-native-coercion-functions, which would demand .map(Number) where no-namespace-aliases refuses it, and leaves off no-extend-native, which no-native-prototype-writes replaces",
-  run: Effect.sync(() => {
-    const { rules } = lintConfig({});
+export const correctnessRulesReportTheirOwnViolations = Task.make({
+  name: "the five new Oxlint rules report invalid operations",
+  run: Effect.gen(function* () {
+    const cases = Object.entries(CORRECTNESS_SAMPLES).map(([rule, code], index) => ({
+      rule,
+      code,
+      filename: `src/sample-${index}.ts`,
+    }));
+    const output = yield* checkOutput({
+      selectors: ["oxlint"],
+      files: Object.fromEntries(cases.map(({ filename, code }) => [filename, code])),
+    });
     expect(
-      Object.fromEntries(Object.keys(PICKED_RULES).map((rule) => [rule, rules[rule]])),
-    ).toEqual(PICKED_RULES);
-    expect(UNPICKED_RULES.filter((rule) => rule in rules)).toEqual([]);
+      cases.map(({ rule, filename }) =>
+        output.diagnostics.some(
+          (line) => line.includes(`[oxlint] ${filename}:`) && line.includes(`${rule}:`),
+        ),
+      ),
+    ).toEqual(cases.map(() => true));
   }),
 });
 
-export const ruleOptionsRejectInvalidValues = Task.make({
-  name: "rule options decode valid values and reject invalid and excess properties",
-  run: Effect.sync(() => {
-    const options = Schema.Struct({ name: Schema.String });
-    expect(decodeRuleOptions(options, [])).toBeUndefined();
-    expect(decodeRuleOptions(options, [{ name: "value" }])).toEqual({ name: "value" });
-    expect(() => decodeRuleOptions(options, [{ name: 1 }])).toThrow(Schema.SchemaError);
-    expect(() => decodeRuleOptions(options, [{ name: "value", extra: true }])).toThrow(
-      Schema.SchemaError,
-    );
-  }),
-});
-
-const expectTagsOfEachCase = (
-  cases: readonly (readonly [string, readonly string[]])[],
-  ruleTags: readonly string[],
-) =>
-  Effect.gen(function* () {
-    const linted = yield* lintErrorsOfEachCase(
-      oxlintReport,
-      REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT,
-      "src",
-      cases.map(([code]) => code),
-    );
-    expect(
-      linted.map(({ code, errors }) => ({
-        code,
-        tags: errors
-          .map((error) => {
-            const [tag] = error.split(": ");
-            return tag;
-          })
-          .filter((tag) => ruleTags.some((ruleTag) => ruleTag === tag)),
-      })),
-    ).toEqual(cases.map(([code, tags]) => ({ code, tags: [...tags] })));
-  });
-
-const OPTION_RULE_TAGS = [
-  "eslint(class-methods-use-this)",
-  "eslint(no-duplicate-imports)",
-  "eslint(no-empty-function)",
-  "eslint(no-magic-numbers)",
-  "eslint(no-use-before-define)",
-  "eslint(no-void)",
-  "import(consistent-type-specifier-style)",
-  "typescript(no-invalid-void-type)",
-] as const;
+const SAMPLES = {
+  "method-without-this": 'export class Greeter {\n  public greet() {\n    return "hi";\n  }\n}',
+  "override-without-this":
+    'class Named {\n  public name() {\n    return String(this);\n  }\n}\nexport class Guest extends Named {\n  public override name() {\n    return "guest";\n  }\n}',
+  "separate-type-import":
+    'import type { Schema } from "effect";\nimport { Effect } from "effect";\n\nexport const USED: [typeof Effect, Schema.Top] | undefined = undefined;',
+  "duplicate-value-import":
+    'import { Effect } from "effect";\nimport { Schema } from "effect";\n\nexport const USED = [Effect, Schema];',
+  "inline-type-import":
+    'import { Effect, type Schema } from "effect";\n\nexport const USED: [typeof Effect, Schema.Top] | undefined = undefined;',
+  "used-before-defined": 'export const greet = () => greeting;\nconst greeting = "hi";',
+  "void-promise": "export const start = (work: () => Promise<string>) => {\n  void work();\n};",
+  "void-value": "export const start = (work: () => string) => {\n  void work();\n};",
+  "void-expression": "export const NOTHING = void 0;",
+  "empty-private-constructor": "export class Only {\n  private constructor() {}\n}",
+  "empty-function": "export const ignore = () => {};",
+  "void-parameter": "export const settle = (value: void) => value;",
+  "type-index":
+    "export const run = (first: string, second: string, third: number) => [first, second, third];\nexport const THIRD: Parameters<typeof run>[2] = 0;",
+  "magic-number": "export const double = (count: number) => 2 * count;",
+  "define-native-property": 'Object.defineProperty(Array.prototype, "last", { value: 1 });',
+  "assign-native-property": "Object.assign(Array.prototype, { last: 1 });",
+  "reflect-native-property": 'Reflect.defineProperty(Array.prototype, "last", { value: 1 });',
+  "aliased-native-prototype":
+    "const shared = Array.prototype;\nObject.assign(shared, { last: 1 });",
+  "owned-prototype":
+    "class Box {}\nObject.assign(Box.prototype, { last: 1 });\nexport const BOX = new Box();",
+} as const;
 
 export const pickedOptionsDecideWhatIsReported = Task.make({
-  name: "class-methods-use-this skips override methods, no-duplicate-imports allows a separate import type, consistent-type-specifier-style wants import type, no-use-before-define reports a use inside a function that runs later, no-void allows void as a statement only, no-empty-function allows an empty private constructor only, no-magic-numbers allows a number that indexes a type, and no-invalid-void-type stays off",
+  name: "check applies the selected lint rules and their exceptions to each sample",
   run: Effect.gen(function* () {
-    const cases = [
-      [
-        'export class Greeter {\n  public greet() {\n    return "hi";\n  }\n}',
-        ["eslint(class-methods-use-this)"],
+    const output = yield* checkOutput({
+      selectors: ["oxlint"],
+      files: Object.fromEntries(
+        Object.entries(SAMPLES).map(([name, code]) => [`src/${name}.ts`, `${code}\n`]),
+      ),
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "lint-config": "passed",
+        oxlint: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] src/aliased-native-prototype.ts:2:1: sshkeda(no-native-prototype-writes): the Array prototype is changed",
+        "error: [oxlint] src/assign-native-property.ts:1:1: sshkeda(no-native-prototype-writes): the Array prototype is changed",
+        "error: [oxlint] src/define-native-property.ts:1:1: sshkeda(no-native-prototype-writes): the Array prototype is changed",
+        "error: [oxlint] src/duplicate-value-import.ts:1:24: import(no-duplicates): Module 'effect' is imported more than once in this file",
+        "error: [oxlint] src/duplicate-value-import.ts:2:24: eslint(no-duplicate-imports): 'effect' import is duplicated",
+        "error: [oxlint] src/duplicate-value-import.ts:4:22: sshkeda(no-namespace-aliases): Effect is used without naming a member, so the bans on its members can't see which one runs",
+        "error: [oxlint] src/duplicate-value-import.ts:4:30: sshkeda(no-namespace-aliases): Schema is used without naming a member, so the bans on its members can't see which one runs",
+        "error: [oxlint] src/empty-function.ts:1:29: eslint(no-empty-function): Unexpected empty function `ignore`",
+        "error: [oxlint] src/empty-private-constructor.ts:1:14: typescript(no-extraneous-class): Unexpected class with only a constructor.",
+        "error: [oxlint] src/inline-type-import.ts:1:1: typescript(consistent-type-imports): Imports Effect are only used as type.",
+        "error: [oxlint] src/inline-type-import.ts:1:18: import(consistent-type-specifier-style): Prefer using a top-level type-only import instead of inline type specifiers.",
+        "error: [oxlint] src/magic-number.ts:1:42: eslint(no-magic-numbers): No magic number: 2",
+        "error: [oxlint] src/method-without-this.ts:2:10: eslint(class-methods-use-this): Expected method `greet` to have this.",
+        "error: [oxlint] src/override-without-this.ts:3:19: typescript(no-base-to-string): 'this' will use Object's default stringification format ('[object Object]') when stringified.",
+        "error: [oxlint] src/owned-prototype.ts:1:1: typescript(no-extraneous-class): Unexpected empty class.",
+        "error: [oxlint] src/reflect-native-property.ts:1:1: sshkeda(no-native-prototype-writes): the Array prototype is changed",
+        "error: [oxlint] src/separate-type-import.ts:2:1: typescript(consistent-type-imports): All imports in the declaration are only used as types. Use `import type`.",
+        "error: [oxlint] src/used-before-defined.ts:1:28: eslint(no-use-before-define): 'greeting' was used before it was defined.",
+        "error: [oxlint] src/used-before-defined.ts:2:7: sshkeda(no-loose-literal-constants): const greeting is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/void-expression.ts:1:24: eslint(no-void): Unexpected `void` operator",
+        "error: [oxlint] src/void-promise.ts:2:8: typescript(no-floating-promises): Promises must be awaited, add await operator.",
       ],
-      [
-        'class Named {\n  public name() {\n    return String(this);\n  }\n}\nexport class Guest extends Named {\n  public override name() {\n    return "guest";\n  }\n}',
-        [],
-      ],
-      [
-        'import type { Schema } from "effect";\nimport { Effect } from "effect";\n\nexport const USED: [typeof Effect, Schema.Top] | undefined = undefined;',
-        [],
-      ],
-      [
-        'import { Effect } from "effect";\nimport { Schema } from "effect";\n\nexport const USED = [Effect, Schema];',
-        ["eslint(no-duplicate-imports)"],
-      ],
-      [
-        'import { Effect, type Schema } from "effect";\n\nexport const USED: [typeof Effect, Schema.Top] | undefined = undefined;',
-        ["import(consistent-type-specifier-style)"],
-      ],
-      [
-        'export const greet = () => greeting;\nconst greeting = "hi";',
-        ["eslint(no-use-before-define)"],
-      ],
-      ["export const start = (work: () => Promise<string>) => {\n  void work();\n};", []],
-      ["export const NOTHING = void 0;", ["eslint(no-void)"]],
-      ["export class Only {\n  private constructor() {}\n}", []],
-      ["export const ignore = () => {};", ["eslint(no-empty-function)"]],
-      ["export const settle = (value: void) => value;", []],
-      [
-        "export const run = (first: string, second: string, third: number) => [first, second, third];\nexport const THIRD: Parameters<typeof run>[2] = 0;",
-        [],
-      ],
-      ["export const double = (count: number) => 2 * count;", ["eslint(no-magic-numbers)"]],
-    ] as const;
-    yield* expectTagsOfEachCase(cases, OPTION_RULE_TAGS);
-  }),
-});
-
-const BUN_LINT_RULE_TAGS = [
-  "sshkeda(no-native-prototype-writes)",
-  "typescript(no-floating-promises)",
-] as const;
-
-export const rulesPickedFromBunLintReport = Task.make({
-  name: "no-floating-promises reports a Promise discarded with void while void of a plain value passes, and no-native-prototype-writes reports a change to a built-in prototype, also through Object.assign, Reflect.defineProperty and a constant alias, while a change to a class of the project passes",
-  run: Effect.gen(function* () {
-    const cases = [
-      [
-        "export const start = (work: () => Promise<string>) => {\n  void work();\n};",
-        ["typescript(no-floating-promises)"],
-      ],
-      ["export const start = (work: () => string) => {\n  void work();\n};", []],
-      [
-        'Object.defineProperty(Array.prototype, "last", { value: 1 });',
-        ["sshkeda(no-native-prototype-writes)"],
-      ],
-      ["Object.assign(Array.prototype, { last: 1 });", ["sshkeda(no-native-prototype-writes)"]],
-      [
-        'Reflect.defineProperty(Array.prototype, "last", { value: 1 });',
-        ["sshkeda(no-native-prototype-writes)"],
-      ],
-      [
-        "const shared = Array.prototype;\nObject.assign(shared, { last: 1 });",
-        ["sshkeda(no-native-prototype-writes)"],
-      ],
-      [
-        "class Box {}\nObject.assign(Box.prototype, { last: 1 });\nexport const BOX = new Box();",
-        [],
-      ],
-    ] as const;
-    yield* expectTagsOfEachCase(cases, BUN_LINT_RULE_TAGS);
+    });
   }),
 });

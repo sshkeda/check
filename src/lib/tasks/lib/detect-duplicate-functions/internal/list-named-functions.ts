@@ -1,23 +1,37 @@
 import { parseSync, Visitor } from "oxc-parser";
 import type {
   ArrowFunctionExpression,
-  BindingPattern,
-  BindingProperty,
-  BindingRestElement,
   Class,
-  Directive,
   Expression,
-  ForStatementInit,
   Function as FunctionNode,
   JSXElementName,
   Node,
-  ParamPattern,
-  Statement,
 } from "oxc-parser";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import {
+  bindingNamesOf,
+  bindingSelectionsOf,
+  lexicalNamesDeclaredBy,
+  varNamesIn,
+  moduleDeclarationOf,
+  importedBindingsIn,
+  exportedNamesIn,
+  definedModuleValues,
+  anonymousDefaultExportsIn,
+  DEFAULT_EXPORT,
+  isRelativeRequest,
+  starRequestsIn,
+  valueRequestsIn,
+} from "./find-function-bindings.ts";
+
+export const MODULE_SCOPE = 0;
+export const LOCAL = "local";
+export const IMPORTED = "imported";
 const IMPLICIT_ARGUMENTS = "arguments";
 const OWN_THIS = "this";
-const INTRINSIC_TAG = /^[a-z]|-/u;
+const PATTERN_SELECTION = "pattern selection";
+const { intrinsicJsxTag: INTRINSIC_TAG } = RULE_REGISTRY.duplicateFunctions;
 
 const withoutParentheses = (expression: Expression): Expression =>
   expression.type === "ParenthesizedExpression"
@@ -27,92 +41,6 @@ const withoutParentheses = (expression: Expression): Expression =>
 const isFunctionAssignedTo = (assigned: Expression | null) => {
   const unwrapped = assigned === null ? undefined : withoutParentheses(assigned);
   return unwrapped?.type === "ArrowFunctionExpression" || unwrapped?.type === "FunctionExpression";
-};
-
-const bindingNamesOf = (
-  pattern: BindingPattern | BindingProperty | BindingRestElement | ParamPattern | null,
-): readonly string[] => {
-  if (pattern === null) {
-    return [];
-  }
-  if (pattern.type === "Identifier") {
-    return [pattern.name];
-  }
-  if (pattern.type === "ObjectPattern") {
-    return pattern.properties.flatMap((property) => bindingNamesOf(property));
-  }
-  if (pattern.type === "ArrayPattern") {
-    return pattern.elements.flatMap((element) => bindingNamesOf(element));
-  }
-  if (pattern.type === "AssignmentPattern") {
-    return bindingNamesOf(pattern.left);
-  }
-  if (pattern.type === "RestElement") {
-    return bindingNamesOf(pattern.argument);
-  }
-  if (pattern.type === "Property") {
-    return bindingNamesOf(pattern.value);
-  }
-  return bindingNamesOf(pattern.parameter);
-};
-
-const lexicalNamesDeclaredBy = (statement: Directive | ForStatementInit | Statement | null) => {
-  const isLexicalDeclaration =
-    statement?.type === "VariableDeclaration" && statement.kind !== "var";
-  if (isLexicalDeclaration) {
-    return statement.declarations.flatMap((declarator) => bindingNamesOf(declarator.id));
-  }
-  if (statement?.type === "FunctionDeclaration") {
-    return statement.id === null ? [] : [statement.id.name];
-  }
-  if (statement?.type === "ClassDeclaration") {
-    return statement.id === null ? [] : [statement.id.name];
-  }
-  return statement?.type === "TSEnumDeclaration" ? [statement.id.name] : [];
-};
-
-const varNamesIn = (
-  statement: Directive | ForStatementInit | Statement | null,
-): readonly string[] => {
-  if (statement === null) {
-    return [];
-  }
-  if (statement.type === "VariableDeclaration") {
-    return statement.kind === "var"
-      ? statement.declarations.flatMap((declarator) => bindingNamesOf(declarator.id))
-      : [];
-  }
-  if (statement.type === "BlockStatement") {
-    return statement.body.flatMap((inner) => varNamesIn(inner));
-  }
-  if (statement.type === "IfStatement") {
-    return [...varNamesIn(statement.consequent), ...varNamesIn(statement.alternate)];
-  }
-  if (statement.type === "ForStatement") {
-    return [...varNamesIn(statement.init), ...varNamesIn(statement.body)];
-  }
-  const isForInOrOf = statement.type === "ForInStatement" || statement.type === "ForOfStatement";
-  if (isForInOrOf) {
-    const left = statement.left.type === "VariableDeclaration" ? varNamesIn(statement.left) : [];
-    return [...left, ...varNamesIn(statement.body)];
-  }
-  const isLoopOrLabel =
-    statement.type === "WhileStatement" ||
-    statement.type === "DoWhileStatement" ||
-    statement.type === "LabeledStatement";
-  if (isLoopOrLabel) {
-    return varNamesIn(statement.body);
-  }
-  if (statement.type === "TryStatement") {
-    return [
-      ...varNamesIn(statement.block),
-      ...(statement.handler === null ? [] : varNamesIn(statement.handler.body)),
-      ...varNamesIn(statement.finalizer),
-    ];
-  }
-  return statement.type === "SwitchStatement"
-    ? statement.cases.flatMap(({ consequent }) => consequent.flatMap((inner) => varNamesIn(inner)))
-    : [];
 };
 
 const componentRootOf = (name: JSXElementName): string | undefined => {
@@ -126,39 +54,117 @@ const componentRootOf = (name: JSXElementName): string | undefined => {
 };
 
 export const namedFunctionsIn = (path: string, text: string) => {
-  const named: { name: string; start: number; end: number; code: Node }[] = [];
-  const scopes: { names: ReadonlySet<string>; isInAFunction: boolean }[] = [];
-  const open: { name: string; code: Node; depth: number; readsAnEnclosingLocal: boolean }[] = [];
+  const { program } = parseSync(path, text, { astType: "ts" });
+  const importedBindings = importedBindingsIn(program);
+  const moduleDeclarations = program.body.map((statement) => moduleDeclarationOf(statement));
+  const moduleDefinitions = new Map([
+    ...definedModuleValues(moduleDeclarations),
+    ...anonymousDefaultExportsIn(program),
+  ]);
+  const named: {
+    name: string;
+    start: number;
+    end: number;
+    code: Node;
+    captures: readonly (readonly (number | string)[])[];
+  }[] = [];
+  const scopes: { names: ReadonlySet<string>; isInAFunction: boolean; id: number }[] = [];
+  const open: {
+    name: string;
+    code: Node;
+    depth: number;
+    isAFunction: boolean;
+    readsAnEnclosingLocal: boolean;
+    captures: Map<string, readonly (number | string)[]>;
+    reads: { key: string; capture: readonly (number | string)[]; at: number }[];
+  }[] = [];
+  const definitions = new Map<
+    string,
+    { code: Node | readonly unknown[]; captures: readonly (readonly (number | string)[])[] }
+  >();
+  const patternDeclarators = new Map<Node, ReturnType<typeof bindingSelectionsOf>>();
+  const bindingIdentifiers = new Set<Node>();
+  const scopeCount = { entered: 0 };
   const typePositions: Node[] = [];
   const propertyNames = new Set<Node>();
+  const memberNamesRead = new Map<Node, string>();
   const caseScopes = new Map<Node, readonly string[]>();
+  const hoistedVarsOfBody = new Map<Node, readonly string[]>();
   const enterScope = (names: readonly string[], isAFunction = false) => {
     scopes.push({
       names: new Set(names),
       isInAFunction: isAFunction || scopes.at(-1)?.isInAFunction === true,
+      id: scopeCount.entered,
     });
+    scopeCount.entered += 1;
   };
   const leaveScope = () => {
     scopes.pop();
   };
-  const read = (name: string) => {
+  const recordCapture = (
+    candidate: (typeof open)[number],
+    key: string,
+    captured: readonly (number | string)[],
+    at: number,
+  ) => {
+    candidate.captures.set(key, captured);
+    candidate.reads.push({ key, capture: captured, at });
+  };
+  const read = (name: string, at: number, member?: string) => {
     if (typePositions.length > 0) {
       return;
     }
     const owner = scopes.findLastIndex(({ names }) => names.has(name));
-    const isAFunctionLocal = owner !== -1 && scopes[owner]?.isInAFunction === true;
-    if (!isAFunctionLocal) {
+    const scope = scopes[owner];
+    if (scope === undefined) {
       return;
     }
     for (const candidate of open) {
       const isCapturedByCandidate = owner < candidate.depth && name !== candidate.name;
       if (isCapturedByCandidate) {
-        candidate.readsAnEnclosingLocal = true;
+        if (scope.isInAFunction) {
+          candidate.readsAnEnclosingLocal = true;
+        } else {
+          const imported = owner === MODULE_SCOPE ? importedBindings.get(name) : undefined;
+          const [request, importedName] = imported ?? [];
+          const readsANamespaceMember = imported?.length === 1 && member !== undefined;
+          const readsAMemberOfAPackageImport =
+            importedName !== undefined &&
+            member !== undefined &&
+            request !== undefined &&
+            !isRelativeRequest(request);
+          const readsAMember = readsANamespaceMember || readsAMemberOfAPackageImport;
+          if (readsAMember) {
+            recordCapture(
+              candidate,
+              `${name}.${member}`,
+              [IMPORTED, path, ...(imported ?? []), member],
+              at,
+            );
+          } else {
+            recordCapture(
+              candidate,
+              name,
+              imported === undefined
+                ? [LOCAL, path, scope.id, name]
+                : [IMPORTED, path, ...imported],
+              at,
+            );
+          }
+        }
       }
     }
   };
-  const openFunction = (name: string, code: Node) => {
-    open.push({ name, code, depth: scopes.length, readsAnEnclosingLocal: false });
+  const openFunction = (name: string, code: Node, isAFunction = true) => {
+    open.push({
+      name,
+      code,
+      depth: scopes.length,
+      isAFunction,
+      readsAnEnclosingLocal: false,
+      captures: new Map(),
+      reads: [],
+    });
   };
   const closeFunction = (code: Node) => {
     const candidate = open.at(-1);
@@ -166,8 +172,35 @@ export const namedFunctionsIn = (path: string, text: string) => {
       return;
     }
     open.pop();
-    if (!candidate.readsAnEnclosingLocal) {
-      named.push({ name: candidate.name, start: code.start, end: code.end, code });
+    const captures = [...candidate.captures.values()];
+    const selections = patternDeclarators.get(code);
+    const value = moduleDefinitions.get(code);
+    const isAPatternDefinition = selections !== undefined && value !== undefined;
+    if (isAPatternDefinition) {
+      for (const selection of selections) {
+        const isReadFor = (at: number) =>
+          [value, ...selection.readsIn].some((node) => node.start <= at && at < node.end);
+        const readsOfSelection = candidate.reads.filter(({ at }) => isReadFor(at));
+        definitions.set(selection.name, {
+          code: [PATTERN_SELECTION, selection.steps, value],
+          captures: [...new Map(readsOfSelection.map((seen) => [seen.key, seen.capture])).values()],
+        });
+      }
+      return;
+    }
+    const definedCode = value;
+    if (definedCode !== undefined) {
+      definitions.set(candidate.name, { code: definedCode, captures });
+    }
+    const isACopyCandidate = candidate.isAFunction && !candidate.readsAnEnclosingLocal;
+    if (isACopyCandidate) {
+      named.push({
+        name: candidate.name,
+        start: code.start,
+        end: code.end,
+        code,
+        captures,
+      });
     }
   };
   const enterFunction = (node: ArrowFunctionExpression | FunctionNode) => {
@@ -176,16 +209,17 @@ export const namedFunctionsIn = (path: string, text: string) => {
     const ownName = isANamedExpression ? [id.name] : [];
     const implicitBindings =
       node.type === "ArrowFunctionExpression" ? [] : [IMPLICIT_ARGUMENTS, OWN_THIS];
-    const hoisted =
-      node.body?.type === "BlockStatement"
-        ? node.body.body.flatMap((statement) => varNamesIn(statement))
-        : [];
+    if (node.body?.type === "BlockStatement") {
+      hoistedVarsOfBody.set(
+        node.body,
+        node.body.body.flatMap((statement) => varNamesIn(statement)),
+      );
+    }
     enterScope(
       [
         ...ownName,
         ...implicitBindings,
         ...node.params.flatMap((parameter) => bindingNamesOf(parameter)),
-        ...hoisted,
       ],
       true,
     );
@@ -204,6 +238,11 @@ export const namedFunctionsIn = (path: string, text: string) => {
       propertyNames.add(node.key);
     }
   };
+  enterScope([
+    ...importedBindings.keys(),
+    ...moduleDeclarations.flatMap((statement) => lexicalNamesDeclaredBy(statement)),
+    ...moduleDeclarations.flatMap((statement) => varNamesIn(statement)),
+  ]);
   new Visitor({
     FunctionDeclaration(node) {
       const { id: declared, body } = node;
@@ -223,16 +262,45 @@ export const namedFunctionsIn = (path: string, text: string) => {
     "ArrowFunctionExpression:exit": leaveScope,
     VariableDeclarator(node) {
       const declared = node.id;
-      const isNamedFunction = declared.type === "Identifier" && isFunctionAssignedTo(node.init);
-      if (isNamedFunction) {
-        openFunction(declared.name, node);
+      if (declared.type !== "Identifier") {
+        if (moduleDefinitions.has(node)) {
+          const selections = bindingSelectionsOf(declared);
+          patternDeclarators.set(node, selections);
+          for (const { identifier } of selections) {
+            bindingIdentifiers.add(identifier);
+          }
+          openFunction(PATTERN_SELECTION, node, false);
+        }
+        return;
+      }
+      const isAFunction = isFunctionAssignedTo(node.init);
+      const isTracked = isAFunction || moduleDefinitions.has(node);
+      if (isTracked) {
+        openFunction(declared.name, node, isAFunction);
       }
     },
     "VariableDeclarator:exit": closeFunction,
+    ExportDefaultDeclaration(node) {
+      if (moduleDefinitions.has(node)) {
+        openFunction(DEFAULT_EXPORT, node, false);
+      }
+    },
+    "ExportDefaultDeclaration:exit": closeFunction,
+    ClassDeclaration(node) {
+      const { id } = node;
+      const isAModuleDefinition = moduleDefinitions.has(node) && id !== null;
+      if (isAModuleDefinition) {
+        openFunction(id.name, node, false);
+      }
+    },
+    "ClassDeclaration:exit": closeFunction,
     ClassExpression: enterClass,
     "ClassExpression:exit": leaveScope,
     BlockStatement(node) {
-      enterScope(node.body.flatMap((statement) => lexicalNamesDeclaredBy(statement)));
+      enterScope([
+        ...node.body.flatMap((statement) => lexicalNamesDeclaredBy(statement)),
+        ...(hoistedVarsOfBody.get(node) ?? []),
+      ]);
     },
     "BlockStatement:exit": leaveScope,
     StaticBlock(node) {
@@ -297,6 +365,11 @@ export const namedFunctionsIn = (path: string, text: string) => {
     MemberExpression(node) {
       if (!node.computed) {
         propertyNames.add(node.property);
+      }
+      const readsANamedMember =
+        !node.computed && node.object.type === "Identifier" && node.property.type === "Identifier";
+      if (readsANamedMember) {
+        memberNamesRead.set(node.object, node.property.name);
       }
     },
     Property: ignoreKey,
@@ -400,17 +473,39 @@ export const namedFunctionsIn = (path: string, text: string) => {
     JSXOpeningElement(node) {
       const component = componentRootOf(node.name);
       if (component !== undefined) {
-        read(component);
+        read(component, node.start);
       }
     },
-    ThisExpression() {
-      read(OWN_THIS);
+    ThisExpression(node) {
+      read(OWN_THIS, node.start);
     },
     Identifier(node) {
-      if (!propertyNames.has(node)) {
-        read(node.name);
+      const isRead = !propertyNames.has(node) && !bindingIdentifiers.has(node);
+      if (isRead) {
+        read(node.name, node.start, memberNamesRead.get(node));
       }
     },
-  }).visit(parseSync(path, text, { astType: "ts" }).program);
-  return named.toSorted((first, second) => first.start - second.start);
+  }).visit(program);
+  const exports = new Map(
+    [...exportedNamesIn(program)].map(
+      ([exported, target]): readonly [string, readonly (number | string)[]] => {
+        if ("request" in target) {
+          return [exported, [IMPORTED, path, ...target.request]];
+        }
+        const imported = importedBindings.get(target.local);
+        const capture =
+          imported === undefined
+            ? [LOCAL, path, MODULE_SCOPE, target.local]
+            : [IMPORTED, path, ...imported];
+        return [exported, capture];
+      },
+    ),
+  );
+  return {
+    functions: named.toSorted((first, second) => first.start - second.start),
+    definitions,
+    exports,
+    stars: starRequestsIn(program),
+    requests: valueRequestsIn(program),
+  };
 };

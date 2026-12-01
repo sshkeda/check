@@ -2,21 +2,22 @@ import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 import { Schema } from "effect";
 
-import { unusedGrantMessage } from "../shared/bans-each-permission-lifts.ts";
-import {
-  FIXED_FALLBACKS,
-  FIXED_FALLBACKS_GRANTED,
-} from "../shared/record-and-grant-permissions-by-path.ts";
+import { FIXED_FALLBACKS_GRANTED, RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { isTagList, isTagText } from "./ban-fallbacks-of-named-recoveries.ts";
 import { decodeRuleOptions, ruleOptionsJsonSchema } from "./describe-and-decode-rule-options.ts";
 import { stepsAfter, stepsAppliedTo } from "./follow-the-steps-applied-to-an-effect.ts";
+import {
+  isEditedAfterTypeScriptReadIt,
+  nonPromiseCatchesFor,
+  rememberForeignPipeCalls,
+  typedLintEvidenceFor,
+} from "./read-typed-lint-evidence.ts";
 import {
   fixedOutcomeOf,
   handlerFunction,
   returnedBranches,
   returnedValuesIn,
 } from "./recognize-fixed-values.ts";
-import { isWholeLibraryErrorTag } from "./recognize-whole-library-error-tags.ts";
 import {
   constantValue,
   effectModuleOperation,
@@ -98,10 +99,14 @@ const effectiveProperties = (handlers: ESTree.Node | undefined, sourceCode: Sour
   });
 };
 
-const catchTagHandlers = (callArguments: readonly ESTree.Node[], sourceCode: SourceCode) => {
+const catchTagHandlers = (
+  callArguments: readonly ESTree.Node[],
+  sourceCode: SourceCode,
+  libraryErrors: ReadonlySet<string>,
+) => {
   const offset = firstNamingArgument(callArguments, isTagList, sourceCode);
   const libraryTags = tagNamesOf(callArguments[offset], sourceCode).filter((tag) =>
-    isWholeLibraryErrorTag(tag),
+    libraryErrors.has(tag),
   );
   return [
     ...(libraryTags.length > 0 ? handler(callArguments[offset + 1], libraryTags.join(" or ")) : []),
@@ -109,7 +114,11 @@ const catchTagHandlers = (callArguments: readonly ESTree.Node[], sourceCode: Sou
   ];
 };
 
-const catchTagsHandlers = (callArguments: readonly ESTree.Node[], sourceCode: SourceCode) => {
+const catchTagsHandlers = (
+  callArguments: readonly ESTree.Node[],
+  sourceCode: SourceCode,
+  libraryErrors: ReadonlySet<string>,
+) => {
   const offset = firstNamingArgument(
     callArguments,
     (node) => node.type === "ObjectExpression",
@@ -117,7 +126,7 @@ const catchTagsHandlers = (callArguments: readonly ESTree.Node[], sourceCode: So
   );
   return [
     ...effectiveProperties(callArguments[offset], sourceCode)
-      .filter(({ key }) => isWholeLibraryErrorTag(key))
+      .filter(({ key }) => libraryErrors.has(key))
       .flatMap(({ key, value }) => handler(value, key)),
     ...handler(callArguments[offset + 1], UNNAMED_FAILURES),
   ];
@@ -147,7 +156,11 @@ const onFailureHandlersFor =
 
 const RECOVERIES: ReadonlyMap<
   string,
-  (callArguments: readonly ESTree.Node[], sourceCode: SourceCode) => ReturnType<typeof handler>
+  (
+    callArguments: readonly ESTree.Node[],
+    sourceCode: SourceCode,
+    libraryErrors: ReadonlySet<string>,
+  ) => ReturnType<typeof handler>
 > = new Map([
   ["catchTag", catchTagHandlers],
   ["catchTags", catchTagsHandlers],
@@ -239,16 +252,21 @@ const optionStepsOf = (node: ESTree.CallExpression, sourceCode: SourceCode) => {
 
 export const noFixedFallbacks = defineRule({
   meta: {
-    type: "problem",
-    messages: {
-      fixed:
-        "{{operation}} answers {{failure}} with the fixed value {{value}} and never reads the failure",
-      unusedGrant: unusedGrantMessage(FIXED_FALLBACKS),
-    },
+    ...RULE_REGISTRY.fixedFallbacks.meta,
     schema: ruleOptionsJsonSchema(FIXED_FALLBACK_OPTIONS),
   },
   create(context) {
+    if (isEditedAfterTypeScriptReadIt(context)) {
+      return {};
+    }
     const { sourceCode } = context;
+    rememberForeignPipeCalls(context);
+    const provenLibraryErrors = new Map<string, ReadonlySet<string>>(
+      typedLintEvidenceFor(context)?.wholeLibraryErrors.map(
+        ([start, end, tags]) => [`${start}:${end}`, new Set(tags)] as const,
+      ),
+    );
+    const synchronousCatches = new Set(nonPromiseCatchesFor(context));
     const options = decodeRuleOptions(FIXED_FALLBACK_OPTIONS, context.options);
     const isGranted = options?.fixedFallbacks === FIXED_FALLBACKS_GRANTED;
     const fixedFallbacks = new Set<ESTree.Node>();
@@ -281,7 +299,11 @@ export const noFixedFallbacks = defineRule({
         }
         const recovery = RECOVERIES.get(operation);
         if (recovery !== undefined) {
-          reportHandlers(recovery(node.arguments, sourceCode), `${moduleName}.${operation}`);
+          const libraryErrors = provenLibraryErrors.get(node.range.join(":")) ?? new Set<string>();
+          reportHandlers(
+            recovery(node.arguments, sourceCode, libraryErrors),
+            `${moduleName}.${operation}`,
+          );
         }
         const fallback = node.arguments.at(-1);
         const isAlwaysFixed = operation === ALWAYS_FIXED_RECOVERY && fallback !== undefined;
@@ -307,7 +329,8 @@ export const noFixedFallbacks = defineRule({
           !isEffectOperation &&
           node.callee.type === "MemberExpression" &&
           memberName(node.callee) === CATCH &&
-          node.arguments.length === 1;
+          node.arguments.length === 1 &&
+          !synchronousCatches.has(node.callee.property.range[0]);
         if (isPromiseCatch) {
           reportHandlers(handler(node.arguments[0], "every rejection"), CATCH);
         }

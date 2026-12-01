@@ -1,5 +1,6 @@
 import type { Context, CreateRule, ESTree } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { effectModuleOperation, propertyKeyName } from "./resolve-what-an-expression-imports.ts";
 
 const COLLECTING_OPERATION = "all";
@@ -28,13 +29,7 @@ const unsafeOptionsMessage = (options: ESTree.Node | undefined) => {
 };
 
 export const noFailuresAsResults = {
-  meta: {
-    type: "problem",
-    messages: {
-      results: "Effect.all turns each failure into a result",
-      opaqueOptions: "Effect.all is given options that are not written inline",
-    },
-  },
+  meta: RULE_REGISTRY.failuresAsResults.meta,
   create(context: Pick<Context, "report" | "sourceCode">) {
     return {
       CallExpression(node) {

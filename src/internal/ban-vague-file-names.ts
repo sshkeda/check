@@ -1,28 +1,12 @@
 import { defineRule } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { fileNameOf, isEntryFileName } from "../shared/match-file-names-and-path-prefixes.ts";
 
-const VAGUE_FILE_NAMES: ReadonlySet<string> = new Set([
-  "utils",
-  "helpers",
-  "common",
-  "misc",
-  "types",
-  "logic",
-  "impl",
-]);
-
-const ENTRY_NAME = "index";
+const { VAGUE_FILE_NAMES, ENTRY_NAME } = RULE_REGISTRY.vagueFileNames.patterns;
 
 export const noVagueFileNames = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      vague: "file name {{fileName}} is {{name}}, which does not say what it does",
-      vagueSuffix: "file name {{fileName}} ends in .{{suffix}}, which does not say what it does",
-      index: "file name {{fileName}} is index but is not an entry",
-    },
-  },
+  meta: RULE_REGISTRY.vagueFileNames.meta,
   create(context) {
     return {
       Program(node) {

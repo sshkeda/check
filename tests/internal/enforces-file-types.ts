@@ -1,311 +1,327 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Effect, FileSystem, Path, Predicate } from "effect";
+import { Effect, FileSystem, Path } from "effect";
+import type { Schema } from "effect";
 
+import { checkOutput, STRICT_COMPILER_OPTIONS } from "../shared/check-output.ts";
 import {
-  packageRootViolations,
-  pathViolations,
-  permissionGrantViolations,
-  sourceViolations,
-} from "../../src/lib/tasks/lib/enforce-file-layout/internal/find-file-layout-violations.ts";
-import {
-  fileTypeViolations,
-  findFileTypeViolations,
-} from "../../src/lib/tasks/lib/enforce-file-types/internal/find-file-type-violations.ts";
-import { encodeJson } from "../../src/lib/tasks/shared/encode-compact-json.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { ProjectQueryCachesLive } from "../../src/lib/tasks/shared/provide-project-query-caches.ts";
-import { recordedGrantsOf } from "../../src/shared/record-and-grant-permissions-by-path.ts";
-import {
-  makeProject as makeProjectWith,
+  encodeFixtureJson,
+  lintConfigSource,
+  makeProject,
   writtenFiles,
-  stagedCheckModule,
 } from "../shared/checked-project.ts";
-import { failureAsValue } from "../shared/failure-as-value.ts";
-import { runTaskFile, taskStatesOf } from "../shared/run-task-files.ts";
 
-const makeProject = makeProjectWith.bind(undefined, REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT);
+const configWith = (grants: Record<string, { readonly permissions: readonly string[] }>) =>
+  encodeFixtureJson(grants).pipe(Effect.map(lintConfigSource));
 
-const FILE_TYPES_TASK = stagedCheckModule("src/lib/tasks/lib/enforce-file-types/index.ts");
+const UNLISTED_TYPE = { permissions: ["hasAnUnlistedFileType"] } as const;
+const UNLISTED_DIRECTORY = { permissions: ["isAnUnlistedDirectory"] } as const;
+const PATCH = { permissions: ["patchesADependency"] } as const;
+const WORKFLOW = ".github/workflows/publish.yml";
+
+const emptyFiles = (files: readonly string[]) =>
+  Object.fromEntries(files.map((file) => [file, ""] as const));
+
+const packageFiles = (name: string, files: Readonly<Record<string, Schema.Json>>) =>
+  Object.entries({
+    "package.json": { name, type: "module" },
+    "tsconfig.json": '{ "files": ["oxlint.config.ts"] }',
+    ...files,
+  }).map(([file, text]) => [`cases/${name}/${file}`, text] as const);
+
+const EXCEPTIONAL_FILES = [
+  "src/native.c",
+  "src/native.cpp",
+  "src/native.rs",
+  "src/report.py",
+  "src/build.sh",
+  "src/build.bash",
+  "src/legacy.js",
+  "src/legacy.jsx",
+  "src/module.mjs",
+  "src/module.cjs",
+  "src/module.mts",
+  "src/module.cts",
+  "src/data.json",
+  "src/data.unknown",
+  "src/no-extension",
+  "Dockerfile",
+  "Makefile",
+  ".eslintrc.cjs",
+  ".gitattributes",
+  ".editorconfig",
+  ".gitmodules",
+  "NOTICE",
+  ".github/CODEOWNERS",
+  "tsconfig.other.json",
+  "README.MD",
+  "notes.markdown",
+] as const;
+
+const PERMITTED_FILES = [
+  "src/index.ts",
+  "src/components/view.tsx",
+  "docs/guide.md",
+  "package.json",
+  "bun.lock",
+  "bunfig.toml",
+  "tsconfig.json",
+  "tsconfig.build.json",
+  "oxlint.config.ts",
+  "oxfmt.config.ts",
+  "vite.config.ts",
+  "bun-env.d.ts",
+  ".gitignore",
+  "LICENSE",
+] as const;
 
 export const foreignCodeAndUnknownFilesNeedExactGrants = Task.make({
-  name: "foreign source languages and unknown data formats need an exact file-type grant while TypeScript, TSX, Markdown and named tools pass",
-  run: Effect.sync(() => {
-    const exceptional = [
-      "src/native.c",
-      "src/native.cpp",
-      "src/native.rs",
-      "src/report.py",
-      "src/build.sh",
-      "src/build.bash",
-      "src/legacy.js",
-      "src/legacy.jsx",
-      "src/module.mjs",
-      "src/module.cjs",
-      "src/module.mts",
-      "src/module.cts",
-      "src/data.json",
-      "src/data.unknown",
-      "src/no-extension",
-      "Dockerfile",
-      "Makefile",
-      ".eslintrc.cjs",
-      ".gitattributes",
-      ".editorconfig",
-      ".gitmodules",
-      "NOTICE",
-      ".github/CODEOWNERS",
-      "tsconfig.other.json",
-      "README.MD",
-      "notes.markdown",
-    ];
-    const permitted = [
-      "src/index.ts",
-      "src/components/view.tsx",
-      "docs/guide.md",
-      "package.json",
-      "bun.lock",
-      "bunfig.toml",
-      "tsconfig.json",
-      "tsconfig.build.json",
-      "oxlint.config.ts",
-      "oxfmt.config.ts",
-      "vite.config.ts",
-      "bun-env.d.ts",
-      ".gitignore",
-      "LICENSE",
-    ];
-    expect(
-      fileTypeViolations([...permitted, ...exceptional], []).map(({ location }) => location),
-    ).toEqual(exceptional);
-    expect(
-      fileTypeViolations(
-        ["src/native.c", "src/other.c"],
-        [{ path: "src/native.c", allow: ["hasAnUnlistedFileType"] }],
-      ).map(({ location }) => location),
-    ).toEqual(["src/other.c"]);
-    expect(
-      fileTypeViolations(["src/native.c"], [{ path: "src", allow: ["isAnUnlistedDirectory"] }]).map(
-        ({ location }) => location,
-      ),
-    ).toEqual(["src/native.c"]);
-  }),
-});
-
-export const aFileInAGrantedDirectoryNeedsItsOwnFileTypeGrant = Task.make({
-  name: "a file type inside a granted directory still needs its own grant",
-  run: Effect.sync(() => {
-    const workflow = ".github/workflows/publish.yml";
-    const directoryGrant = { path: ".github", allow: ["isAnUnlistedDirectory" as const] };
-    expect(
-      fileTypeViolations([workflow], [directoryGrant]).map(({ location }) => location),
-    ).toEqual([workflow]);
-    expect(
-      fileTypeViolations(
-        [workflow],
-        [directoryGrant, { path: workflow, allow: ["hasAnUnlistedFileType"] }],
-      ),
-    ).toEqual([]);
-  }),
-});
-
-export const toolLocationsRemainIndependentOfTypeGrants = Task.make({
-  name: "supported tool names have precise locations and a file-type grant does not move code or a tool file",
-  run: Effect.sync(() => {
-    for (const path of [
-      "tsconfig.json",
-      "src/internal/tsconfig.json",
-      "scripts/tsconfig.json",
-      "referenced/tsconfig.build.json",
-      "oxlint.config.ts",
-      "Dockerfile",
-      "README.md",
-      "src/README.md",
-    ]) {
-      expect(pathViolations(path)).toEqual([]);
-    }
-    for (const path of [
-      "scripts/oxlint.config.ts",
-      "docs/Dockerfile",
-      "src/LICENSE",
-      "src/bun.lock",
-    ]) {
-      expect(pathViolations(path).map(({ _tag }) => _tag)).toEqual(["MisplacedToolFile"]);
-      expect(fileTypeViolations([path], [{ path, allow: ["hasAnUnlistedFileType"] }])).toEqual([]);
-    }
-    for (const path of ["unknown.config.ts", ".custom.ts", "globals.d.ts"]) {
-      expect(fileTypeViolations([path], [])).toEqual([]);
-      expect(sourceViolations(path, "export {};\n").map(({ _tag }) => _tag)).toEqual([
-        "MisplacedAtPackageRoot",
-      ]);
-    }
-    expect(pathViolations("src/native.py")).toEqual([]);
-    expect(sourceViolations("scripts/oxlint.config.ts", "export {};\n")).toEqual([]);
-    expect(pathViolations("src/oxlint.config.ts")[0]?.message).toBe(
-      "is a tool file that belongs in the package root",
-    );
-    expect(
-      packageRootViolations(["docs/tsconfig.json", "docs/Dockerfile"]).map(
-        ({ location }) => location,
-      ),
-    ).toEqual(["docs/tsconfig.json"]);
-  }),
-});
-
-export const exceptionalFileGrantsUseExistingValidation = Task.make({
-  name: "file-type grants reject missing paths and directories, and a Markdown file may be granted its file type",
-  run: Effect.sync(() => {
-    expect(
-      permissionGrantViolations(
-        ["src/index.ts"],
-        [
-          {
-            path: "missing.c",
-            allow: ["hasAnUnlistedFileType"],
-            services: [],
-            cannotImport: [],
-          },
-          { path: "src", allow: ["hasAnUnlistedFileType"], services: [], cannotImport: [] },
-        ],
-      ).map(({ _tag }) => _tag),
-    ).toEqual(["GrantedPathMissing", "DirectoryGrantedPermissions"]);
-    const grants = recordedGrantsOf({ "notes.markdown": { allow: ["hasAnUnlistedFileType"] } });
-    expect(grants).toMatchObject({
-      grants: [{ path: "notes.markdown", allow: ["hasAnUnlistedFileType"] }],
-    });
-    expect(
-      fileTypeViolations(
-        ["notes.markdown"],
-        [{ path: "notes.markdown", allow: ["hasAnUnlistedFileType"] }],
-      ),
-    ).toEqual([]);
-  }),
-});
-
-export const listedPackageFilesDriveTheTypeCheck = Task.make({
-  name: "the file types of a package cover its tracked and untracked files, skip ignored files, leave the files of a nested package to that package's own run, and read exact grants",
+  name: "check reports unlisted file types and accepts exact file and manifest patch grants",
   run: Effect.gen(function* () {
-    const { directory } = yield* makeProject(
-      {
-        "src/index.ts": "export {};\n",
-        ".gitignore": "ignored/\nnode_modules/\n",
-        "src/tracked.c": "",
-        "src/untracked.rs": "",
-        "ignored/hidden.py": "",
-        "nested/package.json": '{"name":"nested"}',
-        "nested/native.cpp": "",
+    const cases = {
+      "directory-grant": {
+        [WORKFLOW]: "",
+        "src/native.c": "",
+        "oxlint.config.ts": yield* configWith({
+          ".github": UNLISTED_DIRECTORY,
+          src: UNLISTED_DIRECTORY,
+        }),
       },
-      'lintConfig({ "src/tracked.c": { allow: ["hasAnUnlistedFileType"] } })',
-    );
-    yield* Task.exec("git", ["init", "--quiet"], { cwd: directory });
-    yield* Task.exec("git", ["add", "src/tracked.c"], { cwd: directory });
-    const failure = yield* findFileTypeViolations(directory).pipe(failureAsValue);
-    expect(Predicate.isTagged(failure, "FileTypeViolations")).toBe(true);
-    if (Predicate.isTagged(failure, "FileTypeViolations")) {
-      expect(failure.violations).toMatchObject([{ location: "src/untracked.rs", fileType: ".rs" }]);
-    }
-    yield* writtenFiles(directory, { "oxlint.config.ts": "not a valid config\n" });
-    expect(yield* findFileTypeViolations(directory)).toBeUndefined();
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const untrackedForbiddenFilesFailTheNextRun = Task.make({
-  name: "a file-type task that passed reports a new untracked C file on its next run",
-  run: Effect.gen(function* () {
-    const { directory, taskStateDirectory } = yield* makeProject({
-      "src/index.ts": "export {};\n",
-      ".gitignore": "node_modules\nrun.ts\n",
-    });
-    yield* writtenFiles(directory, {
-      "run.ts": `import { fileTypes } from ${yield* encodeJson(FILE_TYPES_TASK)};\nexport default fileTypes;\n`,
-    });
-    const options = { cwd: directory, taskStateDirectory };
-    expect(yield* taskStatesOf(yield* runTaskFile("bun run.ts", options))).toContainEqual({
-      task: "file-types",
-      state: "passed",
-    });
-    yield* writtenFiles(directory, { "src/untracked.c": "" });
-    const failure = yield* runTaskFile("bun run.ts", options).pipe(failureAsValue);
-    expect(failure.message).toContain("src/untracked.c");
-    expect(failure.message).toContain("FileTypeNotGranted");
-  }).pipe(Effect.scoped),
-});
-
-export const fileTypesAloneFailsWithoutALintConfig = Task.make({
-  name: "the file-type task run alone in a package without an oxlint.config.ts fails, with lint-config reporting the missing config, instead of passing without checking a file",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const { directory, taskStateDirectory } = yield* makeProject({
-      "src/index.ts": "export {};\n",
-      ".gitignore": "node_modules\nrun.ts\n",
-      "bad.c": "",
-    });
-    yield* fileSystem.remove(path.join(directory, "oxlint.config.ts"));
-    yield* writtenFiles(directory, {
-      "run.ts": `import { fileTypes } from ${yield* encodeJson(FILE_TYPES_TASK)};\nexport default fileTypes;\n`,
-    });
-    yield* Task.exec("git", ["add", "bad.c"], { cwd: directory });
-    const failure = yield* runTaskFile("bun run.ts", { cwd: directory, taskStateDirectory }).pipe(
-      failureAsValue,
-    );
-    expect(failure.message).toContain(
-      "error: [lint-config] oxlint.config.ts: ConfigFileMissing: does not exist",
-    );
-  }).pipe(Effect.scoped),
-});
-
-export const patchFilesNeedOnlyAPatchGrant = Task.make({
-  name: "a .patch file that package.json lists and that is granted patchesADependency, itself or through its directory, needs no file-type grant, while an unlisted .patch file beside it, another file in that directory and an ungranted patch still do",
-  run: Effect.sync(() => {
-    expect(
-      fileTypeViolations(
-        [
+      "exact-grant": {
+        [WORKFLOW]: "",
+        "src/native.c": "",
+        "src/other.c": "",
+        "notes.markdown": "",
+        "oxlint.config.ts": yield* configWith({
+          ".github": UNLISTED_DIRECTORY,
+          [WORKFLOW]: UNLISTED_TYPE,
+          "src/native.c": UNLISTED_TYPE,
+          "notes.markdown": UNLISTED_TYPE,
+        }),
+      },
+      "patch-grant": {
+        ...emptyFiles([
           "patches/effect@4.1.0.patch",
           "patches/@effect%2Fsql-sqlite-bun@4.1.0.patch",
           "patches/notes.patch",
           "patches/notes.txt",
           "fixes/is-number.patch",
           "other/is-odd.patch",
-        ],
-        [
-          { path: "patches", allow: ["patchesADependency"] },
-          { path: "fixes/is-number.patch", allow: ["patchesADependency"] },
-        ],
-        new Set([
-          "patches/effect@4.1.0.patch",
-          "patches/@effect%2Fsql-sqlite-bun@4.1.0.patch",
-          "fixes/is-number.patch",
-          "other/is-odd.patch",
         ]),
-      ).map(({ location }) => location),
-    ).toEqual(["patches/notes.patch", "patches/notes.txt", "other/is-odd.patch"]);
+        "package.json": {
+          name: "patch-grant",
+          patchedDependencies: {
+            "effect@4.1.0": "patches/effect@4.1.0.patch",
+            "@effect/sql-sqlite-bun@4.1.0": "patches/@effect%2Fsql-sqlite-bun@4.1.0.patch",
+            "is-number": "fixes/is-number.patch",
+            "is-odd": "other/is-odd.patch",
+          },
+        },
+        "oxlint.config.ts": yield* configWith({
+          patches: PATCH,
+          "patches/effect@4.1.0.patch": PATCH,
+          "patches/notes.patch": PATCH,
+          "fixes/is-number.patch": PATCH,
+        }),
+      },
+    };
+    const output = yield* checkOutput({
+      selectors: ["file-types"],
+      files: {
+        ...emptyFiles(PERMITTED_FILES),
+        ...emptyFiles(EXCEPTIONAL_FILES),
+        ".gitignore": "node_modules/\n",
+        "tsconfig.json": '{ "files": ["oxlint.config.ts"] }',
+        "oxlint.config.ts": lintConfigSource("{}"),
+        "oxfmt.config.ts": "export {};\n",
+        "package.json": '{ "name": "checked", "type": "module" }',
+        ...Object.fromEntries(
+          Object.entries(cases).flatMap(([name, files]) => packageFiles(name, files)),
+        ),
+      },
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "file-types": "failed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [file-types] .editorconfig: FileTypeNotGranted: has file type .editorconfig, which is not allowed by default",
+        "error: [file-types] .eslintrc.cjs: FileTypeNotGranted: has file type .cjs, which is not allowed by default",
+        "error: [file-types] .gitattributes: FileTypeNotGranted: has file type .gitattributes, which is not allowed by default",
+        "error: [file-types] .github/CODEOWNERS: FileTypeNotGranted: has file type CODEOWNERS, which is not allowed by default",
+        "error: [file-types] .gitmodules: FileTypeNotGranted: has file type .gitmodules, which is not allowed by default",
+        "error: [file-types] Dockerfile: FileTypeNotGranted: has file type Dockerfile, which is not allowed by default",
+        "error: [file-types] Makefile: FileTypeNotGranted: has file type Makefile, which is not allowed by default",
+        "error: [file-types] NOTICE: FileTypeNotGranted: has file type NOTICE, which is not allowed by default",
+        "error: [file-types] README.MD: FileTypeNotGranted: has file type .MD, which is not allowed by default",
+        "error: [file-types] notes.markdown: FileTypeNotGranted: has file type .markdown, which is not allowed by default",
+        "error: [file-types] src/build.bash: FileTypeNotGranted: has file type .bash, which is not allowed by default",
+        "error: [file-types] src/build.sh: FileTypeNotGranted: has file type .sh, which is not allowed by default",
+        "error: [file-types] src/data.json: FileTypeNotGranted: has file type .json, which is not allowed by default",
+        "error: [file-types] src/data.unknown: FileTypeNotGranted: has file type .unknown, which is not allowed by default",
+        "error: [file-types] src/legacy.js: FileTypeNotGranted: has file type .js, which is not allowed by default",
+        "error: [file-types] src/legacy.jsx: FileTypeNotGranted: has file type .jsx, which is not allowed by default",
+        "error: [file-types] src/module.cjs: FileTypeNotGranted: has file type .cjs, which is not allowed by default",
+        "error: [file-types] src/module.cts: FileTypeNotGranted: has file type .cts, which is not allowed by default",
+        "error: [file-types] src/module.mjs: FileTypeNotGranted: has file type .mjs, which is not allowed by default",
+        "error: [file-types] src/module.mts: FileTypeNotGranted: has file type .mts, which is not allowed by default",
+        "error: [file-types] src/native.c: FileTypeNotGranted: has file type .c, which is not allowed by default",
+        "error: [file-types] src/native.cpp: FileTypeNotGranted: has file type .cpp, which is not allowed by default",
+        "error: [file-types] src/native.rs: FileTypeNotGranted: has file type .rs, which is not allowed by default",
+        "error: [file-types] src/no-extension: FileTypeNotGranted: has file type no-extension, which is not allowed by default",
+        "error: [file-types] src/report.py: FileTypeNotGranted: has file type .py, which is not allowed by default",
+        "error: [file-types] tsconfig.other.json: FileTypeNotGranted: has file type .json, which is not allowed by default",
+        "error: [file-types] cases/directory-grant/.github/workflows/publish.yml: FileTypeNotGranted: has file type .yml, which is not allowed by default",
+        "error: [file-types] cases/directory-grant/src/native.c: FileTypeNotGranted: has file type .c, which is not allowed by default",
+        "error: [file-types] cases/exact-grant/src/other.c: FileTypeNotGranted: has file type .c, which is not allowed by default",
+        "error: [file-types] cases/patch-grant/other/is-odd.patch: FileTypeNotGranted: has file type .patch, which is not allowed by default",
+        "error: [file-types] cases/patch-grant/patches/@effect%2Fsql-sqlite-bun@4.1.0.patch: FileTypeNotGranted: has file type .patch, which is not allowed by default",
+        "error: [file-types] cases/patch-grant/patches/notes.patch: FileTypeNotGranted: has file type .patch, which is not allowed by default",
+        "error: [file-types] cases/patch-grant/patches/notes.txt: FileTypeNotGranted: has file type .txt, which is not allowed by default",
+      ],
+    });
   }),
 });
 
-export const fileTypesReadThePatchesTheManifestLists = Task.make({
-  name: "the file-type check reads patchedDependencies from the package's package.json, so a granted patch directory passes the patch it lists and not an unlisted one beside it",
+export const typeGrantsDoNotChangeTheLayout = Task.make({
+  name: "check layout still reports misplaced tools and TypeScript when file types pass",
   run: Effect.gen(function* () {
-    const { directory } = yield* makeProject(
-      {
-        "src/index.ts": "export {};\n",
+    const output = yield* checkOutput({
+      selectors: ["layout", "file-types"],
+      groupDiagnosticsByTask: true,
+      files: {
         ".gitignore": "node_modules/\n",
-        "package.json": yield* encodeJson({
-          name: "patched",
-          patchedDependencies: { "effect@4.1.0": "patches/effect@4.1.0.patch" },
+        ...emptyFiles([
+          "README.md",
+          "Dockerfile",
+          "docs/Dockerfile",
+          "docs/tsconfig.json",
+          "src/README.md",
+          "src/internal/tsconfig.json",
+          "scripts/tsconfig.json",
+          "referenced/tsconfig.build.json",
+          "src/LICENSE",
+          "src/bun.lock",
+          "src/native.py",
+          "notes.markdown",
+        ]),
+        "unknown.config.ts": "export {};\n",
+        ".custom.ts": "export {};\n",
+        "globals.d.ts": "export {};\n",
+        "scripts/oxlint.config.ts": "export {};\n",
+        "src/oxlint.config.ts": "export {};\n",
+        "src/index.ts": "export {};\n",
+        "oxlint.config.ts": yield* configWith({
+          Dockerfile: UNLISTED_TYPE,
+          "scripts/oxlint.config.ts": UNLISTED_TYPE,
+          "docs/Dockerfile": UNLISTED_TYPE,
+          "src/LICENSE": UNLISTED_TYPE,
+          "src/bun.lock": UNLISTED_TYPE,
+          "src/native.py": UNLISTED_TYPE,
+          "notes.markdown": UNLISTED_TYPE,
+          "missing.c": UNLISTED_TYPE,
+          src: UNLISTED_TYPE,
+          referenced: UNLISTED_DIRECTORY,
         }),
-        "patches/effect@4.1.0.patch": "",
-        "patches/notes.patch": "",
       },
-      'lintConfig({ patches: { allow: ["patchesADependency"] } })',
-    );
-    const failure = yield* findFileTypeViolations(directory).pipe(failureAsValue);
-    expect(Predicate.isTagged(failure, "FileTypeViolations")).toBe(true);
-    if (Predicate.isTagged(failure, "FileTypeViolations")) {
-      expect(failure.violations).toMatchObject([
-        { location: "patches/notes.patch", fileType: ".patch" },
-      ]);
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "check.ts": "failed",
+        "file-types": "passed",
+        layout: "failed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [layout] .custom.ts: MisplacedAtPackageRoot: is code at the package root",
+        "error: [layout] docs/Dockerfile: MisplacedToolFile: is a tool file that belongs in the package root",
+        "error: [layout] globals.d.ts: MisplacedAtPackageRoot: is code at the package root",
+        "error: [layout] scripts/oxlint.config.ts: MisplacedToolFile: is a tool file that belongs in the package root",
+        "error: [layout] src/LICENSE: MisplacedToolFile: is a tool file that belongs in the package root",
+        "error: [layout] src/bun.lock: MisplacedToolFile: is a tool file that belongs in the package root",
+        "error: [layout] src/oxlint.config.ts: MisplacedToolFile: is a tool file that belongs in the package root",
+        "error: [layout] unknown.config.ts: MisplacedAtPackageRoot: is code at the package root",
+        "error: [layout] docs/tsconfig.json: MisplacedAtPackageRoot: is not markdown but sits in docs/",
+        "error: [layout] src/README.md: UngrantedDocument: is a document that oxlint.config.ts does not allow",
+        "error: [layout] oxlint.config.ts: GrantedPathMissing: missing.c is listed but is not a repository file or directory",
+        "error: [layout] oxlint.config.ts: DirectoryGrantedPermissions: src is a directory but is granted file permissions or services",
+      ],
+    });
+  }),
+});
+
+export const fileTypesFollowTheNextInventory = Task.make({
+  name: "check reads exact grants, skips ignored files and reports new untracked files on its next run",
+  run: Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const project = yield* makeProject(STRICT_COMPILER_OPTIONS, {
+      "src/index.ts": "export {};\n",
+      ".gitignore": "ignored/\nnode_modules/\n",
+      "src/tracked.c": "",
+      "ignored/hidden.py": "",
+      "nested/package.json": '{"name":"nested"}',
+      "nested/tsconfig.json": '{ "files": ["oxlint.config.ts"] }',
+      "nested/native.cpp": "",
+      "oxlint.config.ts": yield* configWith({ "src/tracked.c": UNLISTED_TYPE }),
+      "nested/oxlint.config.ts": yield* configWith({ "native.cpp": UNLISTED_TYPE }),
+    });
+    const { directory } = project;
+    yield* Task.exec("git", ["add", "src/tracked.c"], { cwd: directory });
+    const fixture = { ...project, selectors: ["file-types"] };
+    {
+      const output = yield* checkOutput(fixture);
+      expect(output).toEqual({
+        status: 0,
+        tasks: {
+          "file-types": "passed",
+          "lint-config": "passed",
+          "start-directory": "passed",
+        },
+        diagnostics: [],
+      });
     }
-  }).pipe(Effect.scoped, Effect.provide(ProjectQueryCachesLive)),
+    yield* writtenFiles(directory, {
+      "src/untracked.rs": "",
+      "src/untracked.c": "",
+      "nested/oxlint.config.ts": lintConfigSource("{}"),
+    });
+    {
+      const output = yield* checkOutput(fixture);
+      expect(output).toEqual({
+        status: 1,
+        tasks: {
+          "file-types": "failed",
+          "lint-config": "passed",
+          "start-directory": "passed",
+        },
+        diagnostics: [
+          "error: [file-types] src/untracked.c: FileTypeNotGranted: has file type .c, which is not allowed by default",
+          "error: [file-types] src/untracked.rs: FileTypeNotGranted: has file type .rs, which is not allowed by default",
+          "error: [file-types] nested/native.cpp: FileTypeNotGranted: has file type .cpp, which is not allowed by default",
+        ],
+      });
+    }
+    yield* fileSystem.remove(path.join(directory, "oxlint.config.ts"));
+    yield* writtenFiles(directory, { "bad.c": "" });
+    yield* Task.exec("git", ["add", "bad.c"], { cwd: directory });
+    {
+      const output = yield* checkOutput(fixture);
+      expect(output).toEqual({
+        status: 1,
+        tasks: {
+          "file-types": "failed",
+          "lint-config": "failed",
+          "start-directory": "passed",
+        },
+        diagnostics: ["error: [lint-config] oxlint.config.ts: ConfigFileMissing: does not exist"],
+      });
+    }
+  }).pipe(Effect.scoped),
 });

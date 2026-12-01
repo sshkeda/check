@@ -1,22 +1,22 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const VAGUE_ERROR_NAME = /^(?:Failure|Error|Invalid|Unknown|Refused)+$/u;
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+import { typedLintEvidenceFor } from "./read-typed-lint-evidence.ts";
 
 export const noVagueErrorNames = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      vague: "error class {{name}} has a vague name",
-    },
-  },
+  meta: RULE_REGISTRY.vagueErrorNames.meta,
   create(context) {
+    const positions = typedLintEvidenceFor(context)?.vagueErrorClasses ?? [];
+    if (positions.length === 0) {
+      return {};
+    }
+    const errorNames = new Set(positions);
     const check = (node: ESTree.Class) => {
-      const name = node.id?.name;
-      const isVaguelyNamedSubclass =
-        node.superClass !== null && name !== undefined && VAGUE_ERROR_NAME.test(name);
-      if (isVaguelyNamedSubclass) {
-        context.report({ node, messageId: "vague", data: { name } });
+      const { id } = node;
+      const isVagueError = id !== null && errorNames.has(id.range[0]);
+      if (isVagueError) {
+        context.report({ node, messageId: "vague", data: { name: id.name } });
       }
     };
     return { ClassDeclaration: check, ClassExpression: check };

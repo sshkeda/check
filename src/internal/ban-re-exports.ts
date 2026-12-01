@@ -1,7 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
-import { Schema } from "effect";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { FORMAT_CONFIG_BINDING, FORMAT_CONFIG_FILE } from "../shared/config-file-names.ts";
 import { fileNameOf, isEntryFileName } from "../shared/match-file-names-and-path-prefixes.ts";
 import { decodeRuleOptions, ruleOptionsJsonSchema } from "./describe-and-decode-rule-options.ts";
@@ -15,35 +15,25 @@ import {
   unwrappedExpression,
 } from "./resolve-what-an-expression-imports.ts";
 
-const DEFAULT_EXPORTS_OF_IMPORTS = ["banned", "allowed"] as const;
+const { meta, options, defaultImportExport, fileKindOverride } = RULE_REGISTRY.reExports;
 
-const RE_EXPORTS_OPTIONS = Schema.Struct({
-  defaultExportOfAnImport: Schema.optionalKey(Schema.Literals(DEFAULT_EXPORTS_OF_IMPORTS)),
-});
+export const isReportedAsAReExport = (
+  statement: ESTree.ExportAllDeclaration | ESTree.ExportNamedDeclaration,
+  filename: string,
+) => {
+  const isIndexFile = isEntryFileName(fileNameOf(filename));
+  if (statement.type === "ExportAllDeclaration") {
+    const isLeftToTheReExportsCheck = isIndexFile && statement.exported !== null;
+    return !isLeftToTheReExportsCheck;
+  }
+  return statement.source !== null && !isIndexFile;
+};
 
 export const noReExports = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      fromModule: "export from {{source}} re-exports another module",
-      everything: "export * from {{source}} re-exports another module",
-      namespace: "export * as {{name}} from {{source}} re-exports another module",
-      importedValue: "export {{exported}} re-exports {{binding}}, imported from {{source}}",
-      importedMember:
-        "export {{exported}} re-exports {{member}}, a member of {{binding}} imported from {{source}}",
-      initializedToImport:
-        "export {{exported}} is initialized to {{binding}}, imported from {{source}}",
-      initializedToMember:
-        "export {{exported}} is initialized to {{member}}, a member of {{binding}} imported from {{source}}",
-      importEquals: "export import {{name}} re-exports another module",
-      exportAssignment: "export = replaces the module's exports",
-    },
-    schema: ruleOptionsJsonSchema(RE_EXPORTS_OPTIONS),
-  },
+  meta: { ...meta, schema: ruleOptionsJsonSchema(options) },
   create(context) {
     const defaultExportOfAnImport =
-      decodeRuleOptions(RE_EXPORTS_OPTIONS, context.options)?.defaultExportOfAnImport ?? "banned";
-    const isIndexFile = isEntryFileName(fileNameOf(context.filename));
+      decodeRuleOptions(options, context.options)?.defaultExportOfAnImport ?? defaultImportExport;
     const isFormatConfigFile = fileNameOf(context.filename) === FORMAT_CONFIG_FILE;
     const reportImport = (
       node: ESTree.Node,
@@ -139,8 +129,7 @@ export const noReExports = defineRule({
         for (const statement of program.body) {
           if (statement.type === "ExportAllDeclaration") {
             const source = statement.source.value;
-            const isLeftToTheReExportsCheck = isIndexFile && statement.exported !== null;
-            if (isLeftToTheReExportsCheck) {
+            if (!isReportedAsAReExport(statement, context.filename)) {
               continue;
             }
             context.report(
@@ -154,7 +143,7 @@ export const noReExports = defineRule({
             );
           } else if (statement.type === "ExportNamedDeclaration") {
             if (statement.source !== null) {
-              if (!isIndexFile) {
+              if (isReportedAsAReExport(statement, context.filename)) {
                 context.report({
                   node: statement,
                   messageId: "fromModule",
@@ -207,7 +196,8 @@ export const noReExports = defineRule({
               importedExpression(statement.declaration, context.sourceCode)?.members.join() ===
                 FORMAT_CONFIG_BINDING;
             const isAllowedDefaultExport =
-              exportsTheFormatConfig || defaultExportOfAnImport === "allowed";
+              exportsTheFormatConfig ||
+              defaultExportOfAnImport === fileKindOverride.setting[1].defaultExportOfAnImport;
             if (!isAllowedDefaultExport) {
               reportImported(statement, DEFAULT_EXPORT, statement.declaration);
             }

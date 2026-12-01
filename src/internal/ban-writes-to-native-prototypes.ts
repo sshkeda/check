@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   GLOBAL_CONTAINERS,
   globalValueOf,
@@ -8,92 +9,17 @@ import {
 } from "./resolve-globals-through-constant-aliases.ts";
 import { isAssignmentTarget, unwrappedExpression } from "./resolve-what-an-expression-imports.ts";
 
-const OBJECT = "Object";
-
-const ERROR = "Error";
-
-const REFLECT = "Reflect";
-
-const PROTOTYPE = "prototype";
-
-const PARENT_PROTOTYPE = "__proto__";
-
-const OBJECT_ASSIGN = "Object.assign";
-
-const REFLECT_SET = "Reflect.set";
-
-const CONSTRUCTORS_UNDER_OBJECT = [
-  "Array",
-  "ArrayBuffer",
-  "BigInt",
-  "Boolean",
-  "AsyncDisposableStack",
-  "DataView",
-  "Date",
-  "DisposableStack",
-  "Error",
-  "FinalizationRegistry",
-  "Function",
-  "Iterator",
-  "Map",
-  "Number",
-  "Promise",
-  "RegExp",
-  "Set",
-  "SharedArrayBuffer",
-  "String",
-  "Symbol",
-  "WeakMap",
-  "WeakRef",
-  "WeakSet",
-] as const;
-
-const ERROR_SUBCLASSES = [
-  "AggregateError",
-  "EvalError",
-  "RangeError",
-  "ReferenceError",
-  "SuppressedError",
-  "SyntaxError",
-  "TypeError",
-  "URIError",
-] as const;
-
-const TYPED_ARRAYS = [
-  "BigInt64Array",
-  "BigUint64Array",
-  "Float16Array",
-  "Float32Array",
-  "Float64Array",
-  "Int16Array",
-  "Int32Array",
-  "Int8Array",
-  "Uint16Array",
-  "Uint32Array",
-  "Uint8Array",
-  "Uint8ClampedArray",
-] as const;
-
-const PARENT_PROTOTYPES = new Map<string, string | undefined>([
-  [OBJECT, undefined],
-  ...CONSTRUCTORS_UNDER_OBJECT.map((name) => [name, OBJECT] as const),
-  ...ERROR_SUBCLASSES.map((name) => [name, ERROR] as const),
-  ...TYPED_ARRAYS.map((name) => [name, undefined] as const),
-]);
-
-const OBJECT_WRITES: ReadonlySet<string> = new Set([
-  "assign",
-  "defineProperties",
-  "defineProperty",
-  "setPrototypeOf",
-]);
-
-const REFLECT_WRITES: ReadonlySet<string> = new Set([
-  "defineProperty",
-  "deleteProperty",
-  "set",
-  "setPrototypeOf",
-]);
+const {
+  OBJECT,
+  REFLECT,
+  PROTOTYPE,
+  PARENT_PROTOTYPE,
+  OBJECT_ASSIGN,
+  REFLECT_SET,
+  PARENT_PROTOTYPES,
+  OBJECT_WRITES,
+  REFLECT_WRITES,
+} = RULE_REGISTRY.nativePrototypeWrites.patterns;
 
 const intrinsic = (
   kind: "constructor" | "container" | "prototype" | "reflect" | "write",
@@ -181,12 +107,7 @@ const prototypeWrittenByCall = (node: ESTree.CallExpression, sourceCode: SourceC
 };
 
 export const noNativePrototypeWrites = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      nativePrototype: "the {{name}} prototype is changed",
-    },
-  },
+  meta: RULE_REGISTRY.nativePrototypeWrites.meta,
   create(context) {
     return {
       MemberExpression(node) {

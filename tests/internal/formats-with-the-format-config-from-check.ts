@@ -3,28 +3,73 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect, FileSystem, Path } from "effect";
 
-import { encodeJson } from "../../src/lib/tasks/shared/encode-compact-json.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
 import {
-  theCheckCommand,
+  checkOutput,
+  checkOutputWithTranscript,
+  STRICT_COMPILER_OPTIONS,
+} from "../shared/check-output.ts";
+import {
+  CHECK_PACKAGE_TYPE_FILES,
   FORMAT_CONFIG_TEXT,
-  linkNodeModulesWithCheck,
-  makeProject as makeProjectWith,
-  PLUGIN,
-  stagedCheckModule,
+  makeProject,
+  writtenFiles,
 } from "../shared/checked-project.ts";
+import {
+  formattedRepository,
+  formattingAt,
+  gitIn,
+  repositoryWith,
+} from "../shared/formatting-project.ts";
 import { runTaskFile, traceFileOf } from "../shared/run-task-files.ts";
 
-const makeProject = makeProjectWith.bind(undefined, REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT);
+const BUN_FORMAT_FAILED = {
+  status: 1,
+  tasks: {
+    formatting: "failed",
+    "format-inputs": "passed",
+    "bun-fmt": "failed",
+    "formatter-files": "passed",
+    "start-directory": "passed",
+  },
+} as const;
 
-const FORMATTING_TASK = stagedCheckModule("src/lib/tasks/lib/format-with-bun-fmt/index.ts");
-const TYPE_CHECK_TASK = stagedCheckModule("src/lib/tasks/lib/type-check-with-bun-check/index.ts");
+const BOTH_FORMAT_TASKS_FAILED = {
+  status: 1,
+  tasks: {
+    formatting: "failed",
+    "format-inputs": "failed",
+    "bun-fmt": "failed",
+    "formatter-files": "passed",
+    "start-directory": "passed",
+  },
+} as const;
+
+const FORMAT_INPUTS_FAILED = {
+  status: 1,
+  tasks: {
+    formatting: "failed",
+    "format-inputs": "failed",
+    "bun-fmt": "passed",
+    "formatter-files": "passed",
+    "start-directory": "passed",
+  },
+} as const;
+
+const FORMATTING_PASSED = {
+  status: 0,
+  tasks: {
+    formatting: "passed",
+    "format-inputs": "passed",
+    "bun-fmt": "passed",
+    "formatter-files": "passed",
+    "start-directory": "passed",
+  },
+  diagnostics: [],
+} as const;
+
 const DIRECTORY_COUNT = 30;
 const UNFORMATTED_EVERY = 2500;
 const MORE_BYTES_THAN_ONE_COMMAND_TAKES = 1_100_000;
-const INDEX_DIGITS = 2;
-const RUN_COUNT = 3;
-
 const BUN_FORMAT_ARGUMENTS = [
   "fmt",
   "--config=oxfmt.config.ts",
@@ -32,61 +77,24 @@ const BUN_FORMAT_ARGUMENTS = [
   "--list-different",
 ] as const;
 
-const repositoryWith = (
-  filesByPath: Readonly<Record<string, string>>,
-  filesAboveRepositoryByPath: Readonly<Record<string, string>> = {},
-) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const parent = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    for (const [file, text] of Object.entries(filesAboveRepositoryByPath)) {
-      yield* fileSystem.writeFileString(path.join(parent, file), text);
-    }
-    const directory = path.join(parent, "repository");
-    yield* linkNodeModulesWithCheck(directory);
-    const files = {
-      "run.ts": `import { formatting } from ${yield* encodeJson(FORMATTING_TASK)};\nexport default formatting;\n`,
-      ...filesByPath,
-    };
-    for (const [file, text] of Object.entries(files)) {
-      yield* fileSystem.makeDirectory(path.dirname(path.join(directory, file)), {
-        recursive: true,
-      });
-      yield* fileSystem.writeFileString(path.join(directory, file), text);
-    }
-    yield* Task.exec("git", ["init", "--quiet"], { cwd: directory });
-    return { directory, taskStateDirectory: yield* fileSystem.makeTempDirectoryScoped() };
-  });
+const plainBunFormat = (mode: "--check" | "--write") => `bun fmt ${mode}`;
 
-const formattedRepository = (
-  filesByPath: Readonly<Record<string, string>>,
-  filesAboveRepositoryByPath: Readonly<Record<string, string>> = {},
-) =>
-  repositoryWith(
-    {
-      ".gitignore": "node_modules\nrun.ts\n",
-      "package.json": '{\n  "name": "formatted"\n}\n',
-      "oxfmt.config.ts": FORMAT_CONFIG_TEXT,
-      ...filesByPath,
-    },
-    filesAboveRepositoryByPath,
-  );
-
-const outputIn = (
-  directory: string,
-  taskStateDirectory: string,
-  command: string,
-  environment: Readonly<Record<string, string>> = {},
-) =>
-  runTaskFile(command, { cwd: directory, taskStateDirectory, env: environment }).pipe(
-    Effect.as("passed"),
-    Effect.catchTag("CommandFailed", (failure) =>
-      Effect.succeed(`${failure.standardOutput}${failure.standardError}`),
+const bunFormatAt = (directory: string, taskStateDirectory: string, command: string) =>
+  runTaskFile(command, { cwd: directory, taskStateDirectory }).pipe(
+    Effect.as({ status: 0, printed: "" }),
+    Effect.catchTag("CommandFailed", ({ code, standardOutput, standardError }) =>
+      Effect.succeed({ status: code, printed: standardOutput + standardError }),
     ),
   );
 
-const plainBunFormat = (mode: "--check" | "--write") => Effect.succeed(`bun fmt ${mode}`);
+const filesListedByBunAt = (
+  directory: string,
+  argumentsForBun: readonly string[] = BUN_FORMAT_ARGUMENTS,
+) =>
+  Task.exec("bun", argumentsForBun, { cwd: directory }).pipe(
+    Effect.catchTag("CommandFailed", ({ standardOutput }) => Effect.succeed(standardOutput)),
+    Effect.map((output) => output.split("\n").filter((line) => line !== "")),
+  );
 
 const UNSORTED_IMPORTS = {
   "src/a.ts": "export const A = 1;\n",
@@ -95,49 +103,32 @@ const UNSORTED_IMPORTS = {
     'import { B } from "./b.ts";\nimport { A } from "./a.ts";\n\nexport const SUM = A + B;\n',
 } as const;
 
-const UNFORMATTED_FILE = /^error: \[bun-fmt\] (?<file>.+): UnformattedFile: is not formatted$/u;
-
-const unformattedFilesBy = (directory: string, taskStateDirectory: string) =>
-  Effect.gen(function* () {
-    const checkOutput = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    const listedByBunFormat = yield* Task.exec("bun", BUN_FORMAT_ARGUMENTS, {
-      cwd: directory,
-    }).pipe(Effect.catchTag("CommandFailed", (failure) => Effect.succeed(failure.standardOutput)));
-    return {
-      check: checkOutput.split("\n").flatMap((line) => UNFORMATTED_FILE.exec(line)?.slice(1) ?? []),
-      bunFormat: listedByBunFormat.split("\n").filter((line) => line !== ""),
-      checkOutput,
-    };
-  });
-
 export const plainBunFormatFixesWhatCheckReports = Task.make({
-  name: "check reports the files that bun fmt --config=oxfmt.config.ts --disable-nested-config --list-different lists, and plain bun fmt --write from the root fixes them",
-  run: Effect.gen(function* () {
-    const { directory, taskStateDirectory } = yield* formattedRepository(UNSORTED_IMPORTS);
-    const unformatted = yield* unformattedFilesBy(directory, taskStateDirectory);
-    expect(unformatted.bunFormat).toEqual(["src/index.ts"]);
-    expect(unformatted.check).toEqual(unformatted.bunFormat);
-    expect(yield* outputIn(directory, taskStateDirectory, yield* plainBunFormat("--write"))).toBe(
-      "passed",
-    );
-    expect(yield* outputIn(directory, taskStateDirectory, "bun run.ts")).toBe("passed");
-  }).pipe(Effect.scoped),
-});
-
-export const ignoresAnEditorConfigAboveTheRepository = Task.make({
-  name: "an .editorconfig above the repository that sets every option it can changes neither the bun fmt task nor plain bun fmt",
+  name: "check and bun fmt ignore the editorconfig above the repository and report the same unsorted imports",
   run: Effect.gen(function* () {
     const { directory, taskStateDirectory } = yield* formattedRepository(
-      { "src/index.ts": 'export const GREETING = "hello";\n' },
+      { ...UNSORTED_IMPORTS, "src/greeting.ts": 'export const GREETING = "hello";\n' },
       {
         ".editorconfig":
           "[*]\nindent_style = tab\nindent_size = 8\nmax_line_length = 30\nend_of_line = crlf\ninsert_final_newline = false\nquote_type = single\n",
       },
     );
-    expect(yield* outputIn(directory, taskStateDirectory, "bun run.ts")).toBe("passed");
-    expect(yield* outputIn(directory, taskStateDirectory, yield* plainBunFormat("--check"))).toBe(
-      "passed",
-    );
+    expect(yield* filesListedByBunAt(directory)).toEqual(["src/index.ts"]);
+    const initial = yield* formattingAt({ directory, taskStateDirectory });
+    expect(initial).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: ["error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted"],
+    });
+    expect(yield* bunFormatAt(directory, taskStateDirectory, plainBunFormat("--write"))).toEqual({
+      status: 0,
+      printed: "",
+    });
+    const formatted = yield* formattingAt({ directory, taskStateDirectory });
+    expect(formatted).toEqual(FORMATTING_PASSED);
+    expect(yield* bunFormatAt(directory, taskStateDirectory, plainBunFormat("--check"))).toEqual({
+      status: 0,
+      printed: "",
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -158,8 +149,11 @@ export const formatsTheOnlyVisibleConfigFile = Task.make({
         cwd: directory,
       }),
     ).toBe("oxfmt.config.ts\n");
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(output).toContain("error: [bun-fmt] oxfmt.config.ts: UnformattedFile: is not formatted");
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: ["error: [bun-fmt] oxfmt.config.ts: UnformattedFile: is not formatted"],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -167,16 +161,25 @@ export const formatsWithTheRootConfigOnly = Task.make({
   name: "a gitignored nested .oxfmtrc.json or oxfmt.config.ts does not change what check lists, because bun fmt formats every file with the root oxfmt.config.ts",
   run: Effect.gen(function* () {
     const { directory, taskStateDirectory } = yield* formattedRepository({
-      ".gitignore": "node_modules\nrun.ts\n.oxfmtrc.json\nsrc/nested/oxfmt.config.ts\n",
+      ".gitignore": "node_modules\n.oxfmtrc.json\nsrc/nested/oxfmt.config.ts\n",
       "src/.oxfmtrc.json": '{ "semi": false }\n',
       "src/nested/oxfmt.config.ts": "export default { semi: false };\n",
       "src/index.ts": FORMATTED_VALUE,
       "src/semicolonless.ts": "export const VALUE = 1\n",
       "src/nested/semicolonless.ts": "export const VALUE = 1\n",
     });
-    const unformatted = yield* unformattedFilesBy(directory, taskStateDirectory);
-    expect(unformatted.bunFormat).toEqual(["src/nested/semicolonless.ts", "src/semicolonless.ts"]);
-    expect(unformatted.check).toEqual(unformatted.bunFormat);
+    expect(yield* filesListedByBunAt(directory)).toEqual([
+      "src/nested/semicolonless.ts",
+      "src/semicolonless.ts",
+    ]);
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] src/nested/semicolonless.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/semicolonless.ts: UnformattedFile: is not formatted",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -188,13 +191,21 @@ export const reportsUnformattedFilesNextToAParseFailure = Task.make({
       "src/index.ts": UNFORMATTED_VALUE,
       "src/other.ts": UNFORMATTED_VALUE,
     });
-    const unformatted = yield* unformattedFilesBy(directory, taskStateDirectory);
-    expect(unformatted.bunFormat).toEqual(["src/index.ts", "src/other.ts"]);
-    expect(unformatted.check.toSorted()).toEqual(unformatted.bunFormat);
-    expect(unformatted.checkOutput).toContain(
-      "error: [bun-fmt] ToolExited: bun fmt exited with code 2",
-    );
-    expect(unformatted.checkOutput).toContain("src/broken.ts");
+    expect(yield* filesListedByBunAt(directory)).toEqual(["src/index.ts", "src/other.ts"]);
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/other.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] ToolExited: bun fmt exited with code 2",
+        "error: [bun-fmt] 1 | export const VALUE = (;",
+        "error: [bun-fmt]                           ^",
+        "error: [bun-fmt] error: Unexpected token",
+        "error: [bun-fmt]     at src/broken.ts:1:23",
+        "error: [bun-fmt] Error occurred when checking code style in the above files.",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -206,36 +217,53 @@ export const formatsNestedPackagesToo = Task.make({
     const { directory, taskStateDirectory } = yield* formattedRepository({
       "nested/package.json": '{\n  "name": "nested"\n}\n',
       "nested/oxfmt.config.ts": FORMAT_CONFIG_TEXT,
-      "nested/run.ts": `import { formatting } from ${yield* encodeJson(FORMATTING_TASK)};\nexport default formatting;\n`,
       ...Object.fromEntries(
         Object.entries(UNSORTED_IMPORTS).map(([file, text]) => [`nested/${file}`, text]),
       ),
       "src/[x]/index.ts": UNFORMATTED_VALUE,
     });
     const nestedDirectory = path.join(directory, "nested");
-    const root = yield* unformattedFilesBy(directory, taskStateDirectory);
-    const nested = yield* unformattedFilesBy(nestedDirectory, taskStateDirectory);
-    expect(root.check.toSorted()).toEqual(["nested/src/index.ts", "src/[x]/index.ts"]);
-    expect(nested.check).toEqual(["src/index.ts"]);
-    const listedByPlainBunFormat = yield* Task.exec("bun", ["fmt", "--list-different"], {
-      cwd: directory,
-    }).pipe(Effect.catchTag("CommandFailed", (failure) => Effect.succeed(failure.standardOutput)));
-    expect(
-      listedByPlainBunFormat
-        .split("\n")
-        .filter((line) => line !== "")
-        .toSorted(),
-    ).toEqual(root.check.toSorted());
+    expect((yield* filesListedByBunAt(directory, ["fmt", "--list-different"])).toSorted()).toEqual([
+      "nested/src/index.ts",
+      "src/[x]/index.ts",
+    ]);
+    const root = yield* formattingAt({ directory, taskStateDirectory });
+    expect(root).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] nested/src/index.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/[x]/index.ts: UnformattedFile: is not formatted",
+      ],
+    });
+    const nested = yield* formattingAt({ directory: nestedDirectory, taskStateDirectory });
+    expect(nested).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: ["error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted"],
+    });
     yield* fileSystem.writeFileString(
       path.join(nestedDirectory, ".oxfmtrc.json"),
       '{ "semi": false }\n',
     );
-    expect((yield* unformattedFilesBy(directory, taskStateDirectory)).checkOutput).toContain(
-      "nested/.oxfmtrc.json: CompetingFormatterConfig: competes with oxfmt.config.ts",
-    );
-    expect(yield* outputIn(nestedDirectory, taskStateDirectory, "bun run.ts")).toContain(
-      ".oxfmtrc.json: CompetingFormatterConfig: competes with oxfmt.config.ts",
-    );
+    const rootWithConflict = yield* formattingAt({ directory, taskStateDirectory });
+    expect(rootWithConflict).toEqual({
+      ...BOTH_FORMAT_TASKS_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] nested/src/index.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/[x]/index.ts: UnformattedFile: is not formatted",
+        "error: [format-inputs] nested/.oxfmtrc.json: CompetingFormatterConfig: competes with oxfmt.config.ts",
+      ],
+    });
+    const nestedWithConflict = yield* formattingAt({
+      directory: nestedDirectory,
+      taskStateDirectory,
+    });
+    expect(nestedWithConflict).toEqual({
+      ...BOTH_FORMAT_TASKS_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted",
+        "error: [format-inputs] .oxfmtrc.json: CompetingFormatterConfig: competes with oxfmt.config.ts",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -253,183 +281,251 @@ export const neverPassesFromAnEarlierRun = Task.make({
       { file: "src/added.ts", text: UNFORMATTED_VALUE, listed: ["src/added.ts"] },
       { file: "src/added.ts", text: FORMATTED_VALUE, listed: [] },
     ] as const;
-    expect(yield* outputIn(directory, taskStateDirectory, "bun run.ts")).toBe("passed");
-    for (const { file, text, listed } of edits) {
-      yield* fileSystem.writeFileString(path.join(directory, file), text);
-      const afterEdit = yield* unformattedFilesBy(directory, taskStateDirectory);
-      expect(afterEdit.bunFormat).toEqual([...listed]);
-      expect(afterEdit.check).toEqual(afterEdit.bunFormat);
-    }
+    const initial = yield* formattingAt({ directory, taskStateDirectory });
+    expect(initial).toEqual(FORMATTING_PASSED);
+    const results = yield* Effect.forEach(edits, ({ file, text, listed }) =>
+      Effect.gen(function* () {
+        yield* fileSystem.writeFileString(path.join(directory, file), text);
+        expect(yield* filesListedByBunAt(directory)).toEqual([...listed]);
+        return yield* formattingAt({ directory, taskStateDirectory });
+      }),
+    );
+    expect(results).toEqual([
+      {
+        ...BUN_FORMAT_FAILED,
+        diagnostics: ["error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted"],
+      },
+      FORMATTING_PASSED,
+      {
+        ...BUN_FORMAT_FAILED,
+        diagnostics: ["error: [bun-fmt] src/added.ts: UnformattedFile: is not formatted"],
+      },
+      FORMATTING_PASSED,
+    ]);
   }).pipe(Effect.scoped),
 });
 
-const FORMAT_CONFIG_ERROR =
-  /^error: (?:\[format-inputs\] |\[bun-fmt\] (?=oxfmt\.config\.ts))(?<violation>(?:\S+: )?[A-Z]\w*: .*)$/u;
-
-const formatConfigViolationsIn = (filesByPath: Readonly<Record<string, string>>) =>
-  Effect.gen(function* () {
-    const { directory, taskStateDirectory } = yield* repositoryWith({
-      ".gitignore": "node_modules\nrun.ts\n",
-      "package.json": '{\n  "name": "a"\n}\n',
-      ...filesByPath,
-    });
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    return output.split("\n").flatMap((line) => FORMAT_CONFIG_ERROR.exec(line)?.slice(1) ?? []);
-  }).pipe(Effect.scoped);
-
-const formatConfigViolations = (text: string) =>
-  formatConfigViolationsIn({ "oxfmt.config.ts": text });
-
 const IMPORT = 'import { FORMAT_CONFIG } from "@sshkeda/check";\n';
-
-const HOLDS_SOMETHING_ELSE =
-  "oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config";
 
 const RETIRED_FORMAT_CONFIG_CALL =
   'import { formatConfig } from "@sshkeda/check";\n\nexport default formatConfig();\n';
 
 export const acceptsOnlyTheFormatConfigOfCheck = Task.make({
-  name: "oxfmt.config.ts must hold only the FORMAT_CONFIG import and its default export, and anything else is one violation that names that text",
+  name: "check accepts its exported config and reports each refused config with the package path",
   run: Effect.gen(function* () {
-    expect(yield* formatConfigViolations(FORMAT_CONFIG_TEXT)).toEqual([]);
-    expect(
-      yield* formatConfigViolations(
-        `// the shared config\nexport default FORMAT_CONFIG;\n\n${IMPORT}`,
+    const clean = yield* formattedRepository({
+      "reordered/package.json": '{\n  "name": "reordered"\n}\n',
+      "reordered/oxfmt.config.ts": `// the shared config\nexport default FORMAT_CONFIG;\n\n${IMPORT}`,
+    });
+    const accepted = yield* formattingAt(clean);
+    expect(accepted).toEqual(FORMATTING_PASSED);
+    const configByPackage = {
+      missing: undefined,
+      "import-only": IMPORT,
+      object: "export default { semi: false };\n",
+      "export-only": "export default FORMAT_CONFIG;\n",
+      "retired-call": RETIRED_FORMAT_CONFIG_CALL,
+      call: `${IMPORT}export default FORMAT_CONFIG();\n`,
+      "call-with-options": `${IMPORT}export default FORMAT_CONFIG({ semi: false });\n`,
+      spread: `${IMPORT}export default { ...FORMAT_CONFIG, semi: false };\n`,
+      satisfies: `${IMPORT}export default FORMAT_CONFIG satisfies object;\n`,
+      "extra-export": `${IMPORT}export const SEMI = false;\nexport default FORMAT_CONFIG;\n`,
+      "type-import": `import type { FORMAT_CONFIG } from "@sshkeda/check";\nexport default FORMAT_CONFIG;\n`,
+      "local-value": "const FORMAT_CONFIG = { semi: false };\n\nexport default FORMAT_CONFIG;\n",
+      unparsable: "export default {\n",
+      "outside-import":
+        'import { FORMAT_CONFIG } from "./loose-format-config.ts";\n\nexport default FORMAT_CONFIG;\n',
+      "outside-spread":
+        'import { FORMAT_CONFIG } from "./loose-format-config.ts";\n\nexport default { ...FORMAT_CONFIG, semi: false };\n',
+    };
+    const refused = yield* formattedRepository(
+      Object.fromEntries(
+        Object.entries(configByPackage).flatMap(([packageName, config]) => {
+          const manifest = [
+            `packages/${packageName}/package.json`,
+            `{ "name": "${packageName}" }\n`,
+          ] as const;
+          return config === undefined
+            ? [manifest]
+            : [manifest, [`packages/${packageName}/oxfmt.config.ts`, config] as const];
+        }),
       ),
-    ).toEqual([]);
-    expect(yield* formatConfigViolationsIn({})).toEqual([
-      "oxfmt.config.ts: ConfigFileMissing: does not exist",
-    ]);
-    for (const text of [
-      IMPORT,
-      "export default { semi: false };\n",
-      "export default FORMAT_CONFIG;\n",
-      RETIRED_FORMAT_CONFIG_CALL,
-      `${IMPORT}export default FORMAT_CONFIG();\n`,
-      `${IMPORT}export default FORMAT_CONFIG({ semi: false });\n`,
-      `${IMPORT}export default { ...FORMAT_CONFIG, semi: false };\n`,
-      `${IMPORT}export default FORMAT_CONFIG satisfies object;\n`,
-      `${IMPORT}export const SEMI = false;\nexport default FORMAT_CONFIG;\n`,
-      `import type { FORMAT_CONFIG } from "@sshkeda/check";\nexport default FORMAT_CONFIG;\n`,
-      "const FORMAT_CONFIG = { semi: false };\n\nexport default FORMAT_CONFIG;\n",
-    ]) {
-      expect(yield* formatConfigViolations(text)).toEqual([HOLDS_SOMETHING_ELSE]);
-    }
-    const unparsable = yield* formatConfigViolations("export default {\n");
-    expect(unparsable).toHaveLength(1);
-    expect(unparsable[0]).toStartWith("oxfmt.config.ts: ConfigFileUnparsable: does not parse: ");
-  }),
+    );
+    yield* writtenFiles(refused.directory, {
+      "packages/outside-import/loose-format-config.ts":
+        "export const FORMAT_CONFIG = { semi: false };\n",
+      "packages/outside-spread/loose-format-config.ts":
+        "export const FORMAT_CONFIG = { semi: false };\n",
+    });
+    const output = yield* formattingAt(refused);
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] packages/call/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/call-with-options/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/export-only/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/extra-export/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/import-only/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/local-value/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/missing/oxfmt.config.ts: ConfigFileMissing: does not exist",
+        "error: [bun-fmt] packages/object/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/outside-import/oxfmt.config.ts:1: ConfigFileImportsFromOutsideCheck: imports FORMAT_CONFIG from ./loose-format-config.ts, which resolves to loose-format-config.ts instead of a file of @sshkeda/check",
+        "error: [bun-fmt] packages/outside-spread/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/retired-call/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/satisfies/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/spread/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/type-import/oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [bun-fmt] packages/unparsable/oxfmt.config.ts: ConfigFileUnparsable: does not parse: Expected `}` but found `EOF`",
+      ],
+    });
+  }).pipe(Effect.scoped),
 });
 
-export const acceptsFormatConfigOnlyFromCheck = Task.make({
-  name: "FORMAT_CONFIG imported from a file outside @sshkeda/check is refused",
-  run: Effect.gen(function* () {
-    expect(
-      yield* formatConfigViolationsIn({
-        "loose-format-config.ts": "export const FORMAT_CONFIG = { semi: false };\n",
-        "oxfmt.config.ts":
-          'import { FORMAT_CONFIG } from "./loose-format-config.ts";\n\nexport default FORMAT_CONFIG;\n',
-      }),
-    ).toEqual([
-      "oxfmt.config.ts:1: ConfigFileImportsFromOutsideCheck: imports FORMAT_CONFIG from ./loose-format-config.ts, which resolves to loose-format-config.ts instead of a file of @sshkeda/check",
-    ]);
-    expect(
-      yield* formatConfigViolationsIn({
-        "loose-format-config.ts": "export const FORMAT_CONFIG = { semi: false };\n",
-        "oxfmt.config.ts":
-          'import { FORMAT_CONFIG } from "./loose-format-config.ts";\n\nexport default { ...FORMAT_CONFIG, semi: false };\n',
-      }),
-    ).toEqual([HOLDS_SOMETHING_ELSE]);
-  }),
-});
-
-const TYPED_CHECK_SHIM =
-  '{ "name": "@sshkeda/check", "type": "module", "exports": { "types": "./index.d.ts", "default": "./index.js" } }\n';
-
-const ERROR_LINE = /^error: (?!\[[^\]]+\] its output is in )/u;
-
-const outputWithFormatConfig = <Failure, Requirements>(
-  formatConfig: string,
-  command: Effect.Effect<string, Failure, Requirements>,
-  runFiles: Readonly<Record<string, string>> = {},
-) =>
+const checkWithFormatConfig = (formatConfig: string, selectors: readonly string[] = []) =>
   Effect.gen(function* () {
-    const { directory, taskStateDirectory } = yield* makeProject(
+    const project = yield* makeProject(
+      STRICT_COMPILER_OPTIONS,
       {
+        ...CHECK_PACKAGE_TYPE_FILES,
         ".gitignore": "node_modules\n",
         "package.json":
           '{\n  "name": "checked",\n  "type": "module",\n  "main": "./src/index.ts"\n}\n',
-        "node_modules/@sshkeda/check/package.json": TYPED_CHECK_SHIM,
-        "node_modules/@sshkeda/check/index.d.ts":
-          "export declare const FORMAT_CONFIG: object;\nexport declare const lintConfig: (options: object) => object;\n",
         "oxfmt.config.ts": formatConfig,
         "oxlint.config.ts":
           'import { lintConfig } from "@sshkeda/check";\n\nexport default lintConfig({});\n',
         "src/index.ts": "export const COUNT = 1;\n",
-        ...runFiles,
       },
       "lintConfig({})",
       { include: ["src/**/*.ts", "oxlint.config.ts", "oxfmt.config.ts"] },
     );
-    return yield* outputIn(directory, taskStateDirectory, yield* command);
-  });
-
-const wholeCheckOutputWithFormatConfig = (formatConfig: string) =>
-  outputWithFormatConfig(formatConfig, theCheckCommand);
+    return yield* checkOutput({ ...project, selectors, groupDiagnosticsByTask: true });
+  }).pipe(Effect.scoped);
 
 export const reportsTheRetiredFormatConfigCallOnce = Task.make({
   name: "a whole check run over a format config that still calls the retired formatConfig() prints one error, which names the text to write, while type-check, oxlint and bun fmt add none",
   run: Effect.gen(function* () {
-    const output = yield* wholeCheckOutputWithFormatConfig(RETIRED_FORMAT_CONFIG_CALL);
-    const errors = output.split("\n").filter((line) => ERROR_LINE.test(line));
-    expect(errors).toEqual([`error: [bun-fmt] ${HOLDS_SOMETHING_ELSE}`]);
-    expect(output).not.toContain("formatConfig");
-    expect(output).toMatch(/^failed: \[bun-fmt\] \(1 of \d+ tasks\), /mu);
+    const output = yield* checkWithFormatConfig(RETIRED_FORMAT_CONFIG_CALL);
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        check: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "typed-checks": "failed",
+        formatting: "failed",
+        layout: "passed",
+        "file-types": "passed",
+        "duplicate-functions": "passed",
+        "format-inputs": "passed",
+        "bun-fmt": "failed",
+        "formatter-files": "passed",
+        "type-check": "failed",
+        oxlint: "passed",
+        "effect-tsgo": "passed",
+        directives: "passed",
+        "checker-queries": "passed",
+        "linted-files-type-checked": "passed",
+      },
+      diagnostics: [
+        "error: [bun-fmt] oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
 export const reportsAFormatConfigSyntaxErrorOnce = Task.make({
   name: "a format config syntax error is reported only by bun-fmt, while directives and export placement leave that refused config to formatting",
   run: Effect.gen(function* () {
-    const output = yield* wholeCheckOutputWithFormatConfig("export default {\n");
-    const errors = output
-      .split("\n")
-      .filter((line) => line.startsWith("error: [") && line.includes(" oxfmt.config.ts: "));
-    expect(errors).toEqual([
-      "error: [bun-fmt] oxfmt.config.ts: ConfigFileUnparsable: does not parse: Expected `}` but found `EOF`",
-    ]);
+    const output = yield* checkWithFormatConfig("export default {\n");
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        check: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "typed-checks": "failed",
+        formatting: "failed",
+        layout: "passed",
+        "file-types": "passed",
+        "duplicate-functions": "passed",
+        "format-inputs": "passed",
+        "bun-fmt": "failed",
+        "formatter-files": "passed",
+        "type-check": "failed",
+        oxlint: "passed",
+        "effect-tsgo": "passed",
+        directives: "passed",
+        "checker-queries": "passed",
+        "linted-files-type-checked": "passed",
+      },
+      diagnostics: [
+        "error: [bun-fmt] oxfmt.config.ts: ConfigFileUnparsable: does not parse: Expected `}` but found `EOF`",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
 export const reportsTypeErrorsInAFormatConfigCheckAccepts = Task.make({
   name: "a format config that holds the FORMAT_CONFIG import and export but also a reference to a missing file still fails type-check and oxlint, since only a config the format check refuses has its type and lint errors left to that check",
   run: Effect.gen(function* () {
-    const output = yield* wholeCheckOutputWithFormatConfig(
+    const output = yield* checkWithFormatConfig(
       `/// <reference path="./missing.d.ts" />\n${FORMAT_CONFIG_TEXT}`,
     );
-    expect(output).toContain(
-      "error: [type-check] oxfmt.config.ts:1:22: TS6053: File './missing.d.ts' not found.",
-    );
-    expect(output).toContain(
-      "error: [oxlint] oxfmt.config.ts:1:1: typescript(triple-slash-reference):",
-    );
-    expect(output).not.toContain("ConfigFileHoldsSomethingElse");
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        check: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "typed-checks": "failed",
+        formatting: "failed",
+        layout: "passed",
+        "file-types": "passed",
+        "duplicate-functions": "passed",
+        "format-inputs": "passed",
+        "bun-fmt": "failed",
+        "formatter-files": "passed",
+        "type-check": "failed",
+        oxlint: "failed",
+        "effect-tsgo": "passed",
+        directives: "passed",
+        "checker-queries": "passed",
+        "linted-files-type-checked": "passed",
+      },
+      diagnostics: [
+        "error: [bun-fmt] tsconfig.json: UnformattedFile: is not formatted",
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] oxfmt.config.ts:1:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] oxfmt.config.ts:1:1: typescript(triple-slash-reference): Do not use a triple slash reference for ./missing.d.ts, use `import` style instead.",
+        "error: [type-check] ToolExited: bun exited with code 1",
+        "error: [type-check] oxfmt.config.ts:1:22: TS6053: File './missing.d.ts' not found.",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
 export const typeCheckAloneFailsOnTypeErrorsItLeavesToTheFormatCheck = Task.make({
   name: "type-check run alone over a format config the format check refuses fails on the type errors it leaves to that check, which bun-fmt prints once",
   run: Effect.gen(function* () {
-    const output = yield* outputWithFormatConfig(
-      "export default missingName;\n",
-      Effect.succeed("bun run.ts"),
-      {
-        ".gitignore": "node_modules\nrun.ts\n",
-        "run.ts": `import { typeCheck } from ${yield* encodeJson(TYPE_CHECK_TASK)};\nexport default typeCheck;\n`,
+    const output = yield* checkWithFormatConfig("export default missingName;\n", ["type-check"]);
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "type-check": "failed",
+        "typescript-config": "passed",
+        "start-directory": "passed",
+        formatting: "failed",
+        "format-inputs": "passed",
+        "bun-fmt": "failed",
+        "formatter-files": "passed",
       },
-    );
-    expect(output).toContain(`[bun-fmt] ${HOLDS_SOMETHING_ELSE}`);
-    expect(output).not.toContain("TS2304");
+      diagnostics: [
+        "error: [bun-fmt] oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -448,44 +544,50 @@ const COMPETING_FORMATTER_CONFIGS = [
 ] as const;
 
 export const reportsEveryOtherFormatterConfigInThePackage = Task.make({
-  name: "every oxfmt or Prettier config and .prettierignore that git lists in the package other than the root oxfmt.config.ts is reported, and so are a gitignored .prettierignore at the root and a prettier field in a package.json, while files in gitignored directories and node_modules and an .editorconfig pass, and a nested package's competing configs are reported at their path in that package",
+  name: "every oxfmt or Prettier config and .prettierignore that git lists in the package other than the root oxfmt.config.ts is reported, and so is a gitignored .prettierignore at the root, while files in gitignored directories and node_modules, an .editorconfig and package.json prettier fields pass, and a nested package's competing configs are reported at their path in that package",
   run: Effect.gen(function* () {
-    expect(
-      yield* formatConfigViolationsIn({
-        ".gitignore": "node_modules\nrun.ts\nignored\n.claude/worktrees\n/.prettierignore\n",
-        "oxfmt.config.ts": FORMAT_CONFIG_TEXT,
-        ".prettierignore": "dist\n",
-        "ignored/.prettierrc": "{}\n",
-        ".claude/worktrees/old/.oxfmtrc.json": "{}\n",
-        "node_modules/a/.prettierrc": "{}\n",
-        "nested/package.json": '{ "name": "nested", "prettier": {} }\n',
-        "nested/.prettierrc": "{}\n",
-        "tools/package.json": '{ "prettier": {} }\n',
-        ".editorconfig": "[*]\nindent_style = tab\n",
-        ...Object.fromEntries(COMPETING_FORMATTER_CONFIGS.map((file) => [file, "{}\n"])),
-      }),
-    ).toEqual([
-      ...[...COMPETING_FORMATTER_CONFIGS, ".prettierignore"]
-        .toSorted()
-        .map((file) => `${file}: CompetingFormatterConfig: competes with oxfmt.config.ts`),
-      'tools/package.json: PackagePrettierField: has a "prettier" field, which competes with oxfmt.config.ts',
-      "nested/.prettierrc: CompetingFormatterConfig: competes with oxfmt.config.ts",
-      'nested/package.json: PackagePrettierField: has a "prettier" field, which competes with oxfmt.config.ts',
-    ]);
-  }),
+    const project = yield* formattedRepository({
+      ".gitignore": "node_modules\nignored\n.claude/worktrees\n/.prettierignore\n",
+      "oxfmt.config.ts": FORMAT_CONFIG_TEXT,
+      ".prettierignore": "dist\n",
+      "package.json": '{\n  "name": "formatted",\n  "prettier": {}\n}\n',
+      "src/unformatted.ts": UNFORMATTED_VALUE,
+      "ignored/.prettierrc": "{}\n",
+      ".claude/worktrees/old/.oxfmtrc.json": "{}\n",
+      "node_modules/a/.prettierrc": "{}\n",
+      "nested/package.json": '{\n  "name": "nested",\n  "prettier": {}\n}\n',
+      "nested/oxfmt.config.ts": FORMAT_CONFIG_TEXT,
+      "nested/.prettierrc": "{}\n",
+      "tools/package.json": '{\n  "prettier": {}\n}\n',
+      ".editorconfig": "[*]\nindent_style = tab\n",
+      ...Object.fromEntries(COMPETING_FORMATTER_CONFIGS.map((file) => [file, "{}\n"])),
+    });
+    const output = yield* formattingAt(project);
+    expect(output).toEqual({
+      ...BOTH_FORMAT_TASKS_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] oxfmt.config.js: UnformattedFile: is not formatted",
+        "error: [bun-fmt] oxfmt.config.mts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] prettier.config.js: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/oxfmt.config.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/unformatted.ts: UnformattedFile: is not formatted",
+        "error: [format-inputs] .oxfmtrc.json: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] .oxfmtrc.json5: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] .oxfmtrc.yaml: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] .prettierignore: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] .prettierrc: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] .prettierrc.json: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] docs/.prettierignore: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] oxfmt.config.js: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] oxfmt.config.mts: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] prettier.config.js: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] src/app/.oxfmtrc.json: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] src/oxfmt.config.ts: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] nested/.prettierrc: CompetingFormatterConfig: competes with oxfmt.config.ts",
+      ],
+    });
+  }).pipe(Effect.scoped),
 });
-
-const gitIn = (directory: string, gitArguments: readonly string[]) =>
-  Task.exec("git", gitArguments, { cwd: directory });
-
-const linesOfTag = (output: string, tag: string) =>
-  output.split("\n").filter((line) => line.startsWith("error: [") && line.includes(` ${tag}: `));
-
-const unformattedLinesIn = (output: string) =>
-  linesOfTag(output, "UnformattedFile").map((line) => UNFORMATTED_FILE.exec(line)?.[1] ?? line);
-
-const ROOT_PRETTIER_IGNORE_REPORT =
-  "error: [format-inputs] .prettierignore: CompetingFormatterConfig: competes with oxfmt.config.ts";
 
 export const formatsExactlyTheFilesGitLists = Task.make({
   name: "check formats every file git lists and no other: a tracked file that .gitignore, a nested .gitignore or .git/info/exclude matches is listed, a file .prettierignore names is left to bun fmt, which skips it, while the .prettierignore is reported, an untracked file that core.excludesFile matches is not, and a tracked file of a nested package that its .gitignore matches is listed too",
@@ -494,7 +596,7 @@ export const formatsExactlyTheFilesGitLists = Task.make({
     const path = yield* Path.Path;
     const { directory, taskStateDirectory } = yield* formattedRepository(
       {
-        ".gitignore": "node_modules\nrun.ts\nsrc/root-ignored.ts\nsrc/untracked-ignored.ts\n",
+        ".gitignore": "node_modules\nsrc/root-ignored.ts\nsrc/untracked-ignored.ts\n",
         ".prettierignore": "src/prettier-ignored.ts\n",
         "src/.gitignore": "nested-ignored.ts\n",
         "src/root-ignored.ts": UNFORMATTED_VALUE,
@@ -527,14 +629,17 @@ export const formatsExactlyTheFilesGitLists = Task.make({
       "src/excluded.ts",
       "nested",
     ]);
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(unformattedLinesIn(output)).toEqual([
-      "nested/ignored.ts",
-      "src/excluded.ts",
-      "src/nested-ignored.ts",
-      "src/root-ignored.ts",
-    ]);
-    expect(linesOfTag(output, "CompetingFormatterConfig")).toEqual([ROOT_PRETTIER_IGNORE_REPORT]);
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BOTH_FORMAT_TASKS_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] nested/ignored.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/excluded.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/nested-ignored.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/root-ignored.ts: UnformattedFile: is not formatted",
+        "error: [format-inputs] .prettierignore: CompetingFormatterConfig: competes with oxfmt.config.ts",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -543,62 +648,22 @@ export const refusesIgnoredCompetingConfigsAtTheRoot = Task.make({
   run: Effect.gen(function* () {
     const ignoredAtTheRoot = [".oxfmtrc.json", ".oxfmtrc.jsonc", ".prettierrc", "oxfmt.config.mts"];
     const { directory, taskStateDirectory } = yield* formattedRepository({
-      ".gitignore": `node_modules\nrun.ts\n${ignoredAtTheRoot.map((file) => `/${file}`).join("\n")}\n`,
+      ".gitignore": `node_modules\n${ignoredAtTheRoot.map((file) => `/${file}`).join("\n")}\n`,
       ...Object.fromEntries(ignoredAtTheRoot.map((file) => [file, "{}\n"])),
       "src/index.ts": FORMATTED_VALUE,
     });
-    expect(
-      yield* outputIn(directory, taskStateDirectory, yield* plainBunFormat("--check")),
-    ).toContain(".oxfmtrc");
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(linesOfTag(output, "CompetingFormatterConfig")).toEqual(
-      ignoredAtTheRoot
-        .toSorted()
-        .map(
-          (file) =>
-            `error: [format-inputs] ${file}: CompetingFormatterConfig: competes with oxfmt.config.ts`,
-        ),
-    );
-  }).pipe(Effect.scoped),
-});
-
-export const leavesSymbolicLinksToTheFilesBehindThem = Task.make({
-  name: "a tracked, untracked or unstaged symbolic link is neither refused nor passed to bun fmt, so a file outside the package is not formatted and a file in the package is listed once under its own path",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const { directory, taskStateDirectory } = yield* formattedRepository(
-      { "src/index.ts": UNFORMATTED_VALUE, "src/becomes-a-link.ts": FORMATTED_VALUE },
-      { "outside.ts": UNFORMATTED_VALUE },
-    );
-    yield* fileSystem.symlink("../../outside.ts", path.join(directory, "src/tracked-link.ts"));
-    yield* fileSystem.symlink("index.ts", path.join(directory, "src/inside-link.ts"));
-    yield* gitIn(directory, ["add", "src"]);
-    yield* fileSystem.symlink("../../outside.ts", path.join(directory, "src/untracked-link.ts"));
-    yield* fileSystem.remove(path.join(directory, "src/becomes-a-link.ts"));
-    yield* fileSystem.symlink("index.ts", path.join(directory, "src/becomes-a-link.ts"));
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(output).not.toContain("SymbolicLink");
-    expect(unformattedLinesIn(output)).toEqual(["src/index.ts"]);
-  }).pipe(Effect.scoped),
-});
-
-export const runsBunFormatNextToACompetingConfig = Task.make({
-  name: "a competing config does not stop bun fmt, so one run reports both the competing config and the unformatted files",
-  run: Effect.gen(function* () {
-    const { directory, taskStateDirectory } = yield* formattedRepository({
-      ".prettierrc": "{}\n",
-      "package.json": '{\n  "name": "formatted",\n  "prettier": {}\n}\n',
-      "src/index.ts": UNFORMATTED_VALUE,
+    const native = yield* bunFormatAt(directory, taskStateDirectory, plainBunFormat("--check"));
+    expect(native.printed).toContain(".oxfmtrc");
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...FORMAT_INPUTS_FAILED,
+      diagnostics: [
+        "error: [format-inputs] .oxfmtrc.json: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] .oxfmtrc.jsonc: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] .prettierrc: CompetingFormatterConfig: competes with oxfmt.config.ts",
+        "error: [format-inputs] oxfmt.config.mts: CompetingFormatterConfig: competes with oxfmt.config.ts",
+      ],
     });
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(output).toContain(
-      "error: [format-inputs] .prettierrc: CompetingFormatterConfig: competes with oxfmt.config.ts",
-    );
-    expect(output).toContain(
-      'error: [format-inputs] package.json: PackagePrettierField: has a "prettier" field, which competes with oxfmt.config.ts',
-    );
-    expect(output).toContain("error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted");
   }).pipe(Effect.scoped),
 });
 
@@ -610,12 +675,14 @@ export const checksFormatInputsWhenTheFormatConfigIsRefused = Task.make({
       "oxfmt.config.ts": `${IMPORT}export default { semi: false };\n`,
       "src/index.ts": UNFORMATTED_VALUE,
     });
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(output).toContain(`error: [bun-fmt] ${HOLDS_SOMETHING_ELSE}`);
-    expect(output).toContain(
-      "error: [format-inputs] .prettierrc: CompetingFormatterConfig: competes with oxfmt.config.ts",
-    );
-    expect(output).not.toContain("UnformattedFile");
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BOTH_FORMAT_TASKS_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] oxfmt.config.ts: ConfigFileHoldsSomethingElse: holds something other than check's config",
+        "error: [format-inputs] .prettierrc: CompetingFormatterConfig: competes with oxfmt.config.ts",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -627,22 +694,42 @@ export const reportsTheRootPrettierIgnoreBunFormatOpens = Task.make({
       { file: ".Prettierignore", tracked: false },
     ]) {
       const { directory, taskStateDirectory } = yield* formattedRepository({
-        ".gitignore": `node_modules\nrun.ts\n${tracked ? "" : `/${file}\n`}`,
+        ".gitignore": `node_modules\n${tracked ? "" : `/${file}\n`}`,
         [file]: "src\n",
         "src/index.ts": UNFORMATTED_VALUE,
       });
       if (tracked) {
         yield* gitIn(directory, ["add", file]);
       }
-      const bunFormatReadsIt =
-        (yield* outputIn(directory, taskStateDirectory, yield* plainBunFormat("--check"))) ===
-        "passed";
-      expect(
-        linesOfTag(
-          yield* outputIn(directory, taskStateDirectory, "bun run.ts"),
-          "CompetingFormatterConfig",
-        ),
-      ).toEqual(bunFormatReadsIt ? [ROOT_PRETTIER_IGNORE_REPORT] : []);
+      const native = yield* bunFormatAt(directory, taskStateDirectory, plainBunFormat("--check"));
+      const output = yield* formattingAt({ directory, taskStateDirectory });
+      const expected =
+        native.status === 0
+          ? {
+              status: 1,
+              tasks: {
+                formatting: "failed",
+                "format-inputs": "failed",
+                "bun-fmt": "passed",
+                "formatter-files": "passed",
+                "start-directory": "passed",
+              },
+              diagnostics: [
+                "error: [format-inputs] .prettierignore: CompetingFormatterConfig: competes with oxfmt.config.ts",
+              ],
+            }
+          : {
+              status: 1,
+              tasks: {
+                formatting: "failed",
+                "format-inputs": "passed",
+                "bun-fmt": "failed",
+                "formatter-files": "passed",
+                "start-directory": "passed",
+              },
+              diagnostics: ["error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted"],
+            };
+      expect(output).toEqual(expected);
     }
   }).pipe(Effect.scoped),
 });
@@ -651,15 +738,18 @@ export const formatsTrackedFilesThatACaseVariantGitignoreMatches = Task.make({
   name: "a tracked file that a case-variant .GITIGNORE matches is formatted and listed, because check passes bun fmt every file git lists instead of predicting which ones bun fmt's ignore rules skip",
   run: Effect.gen(function* () {
     const { directory, taskStateDirectory } = yield* repositoryWith({
-      ".GITIGNORE": "node_modules\nrun.ts\nsrc/ignored.ts\n",
+      ".GITIGNORE": "node_modules\nsrc/ignored.ts\n",
       "package.json": '{\n  "name": "formatted"\n}\n',
       "oxfmt.config.ts": FORMAT_CONFIG_TEXT,
       "src/ignored.ts": UNFORMATTED_VALUE,
       "src/index.ts": FORMATTED_VALUE,
     });
     yield* gitIn(directory, ["add", "--force", "src/ignored.ts"]);
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(unformattedLinesIn(output)).toEqual(["src/ignored.ts"]);
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: ["error: [bun-fmt] src/ignored.ts: UnformattedFile: is not formatted"],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -667,14 +757,15 @@ export const leavesInstalledPackagesOutOfThePackagesItChecks = Task.make({
   name: "a package installed in a node_modules directory that git does not ignore is not checked as a nested package, so check asks it for no oxfmt.config.ts and formats the files of the package that runs it",
   run: Effect.gen(function* () {
     const { directory, taskStateDirectory } = yield* repositoryWith({
-      ".gitignore": "run.ts\n",
       "package.json": '{\n  "name": "formatted"\n}\n',
       "oxfmt.config.ts": FORMAT_CONFIG_TEXT,
       "src/index.ts": UNFORMATTED_VALUE,
     });
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(output).not.toContain("ConfigFileMissing");
-    expect(unformattedLinesIn(output)).toEqual(["src/index.ts"]);
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: ["error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted"],
+    });
   }).pipe(Effect.scoped),
 });
 
@@ -691,36 +782,18 @@ export const reportsPathsBunFormatCannotPrintExactlyNextToTheOthers = Task.make(
       "!bang.ts": UNFORMATTED_VALUE,
       "src/index.ts": UNFORMATTED_VALUE,
     });
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(unformattedLinesIn(output).toSorted()).toEqual(
-      [
-        String.raw`"src/line\nbreak.ts"`,
-        String.raw`"src/carriage\rreturn.ts"`,
-        String.raw`"src/tab\tname.ts"`,
-        "!bang.ts",
-        String.raw`src/back\slash.ts`,
-        "src/index.ts",
-      ].toSorted(),
-    );
-  }).pipe(Effect.scoped),
-});
-
-export const formatsAFileThatTheIndexStillCallsALink = Task.make({
-  name: "a regular file that the index records as a symbolic link and that --assume-unchanged hides is formatted and listed, not refused as a link, because check looks at the file on disk",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const { directory, taskStateDirectory } = yield* formattedRepository({
-      "src/index.ts": FORMATTED_VALUE,
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] !bang.ts: UnformattedFile: is not formatted",
+        String.raw`error: [bun-fmt] src/back\slash.ts: UnformattedFile: is not formatted`,
+        String.raw`error: [bun-fmt] "src/carriage\rreturn.ts": UnformattedFile: is not formatted`,
+        "error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted",
+        String.raw`error: [bun-fmt] "src/line\nbreak.ts": UnformattedFile: is not formatted`,
+        String.raw`error: [bun-fmt] "src/tab\tname.ts": UnformattedFile: is not formatted`,
+      ],
     });
-    const wasLink = path.join(directory, "src/was-link.ts");
-    yield* fileSystem.symlink("index.ts", wasLink);
-    yield* gitIn(directory, ["add", "src"]);
-    yield* gitIn(directory, ["update-index", "--assume-unchanged", "src/was-link.ts"]);
-    yield* fileSystem.remove(wasLink);
-    yield* fileSystem.writeFileString(wasLink, UNFORMATTED_VALUE);
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(unformattedLinesIn(output)).toEqual(["src/was-link.ts"]);
   }).pipe(Effect.scoped),
 });
 
@@ -738,7 +811,7 @@ export const splitsAFileListLongerThanOneCommandTakes = Task.make({
       { length: 15_000 },
       (_slot, index) => `${LONG_DIRECTORY}-${index % DIRECTORY_COUNT}/file-${index}.ts`,
     );
-    const unformatted = files.filter((_file, index) => index % UNFORMATTED_EVERY === 0);
+    const unformatted = new Set(files.filter((_file, index) => index % UNFORMATTED_EVERY === 0));
     yield* Effect.forEach(new Set(files.map((file) => path.dirname(file))), (fileDirectory) =>
       fileSystem.makeDirectory(path.join(directory, fileDirectory), { recursive: true }),
     );
@@ -747,42 +820,30 @@ export const splitsAFileListLongerThanOneCommandTakes = Task.make({
       (file) =>
         fileSystem.writeFileString(
           path.join(directory, file),
-          unformatted.includes(file) ? UNFORMATTED_VALUE : FORMATTED_VALUE,
+          unformatted.has(file) ? UNFORMATTED_VALUE : FORMATTED_VALUE,
         ),
       { concurrency: 64 },
     );
     expect(files.reduce((bytes, file) => bytes + file.length + 1, 0)).toBeGreaterThan(
       MORE_BYTES_THAN_ONE_COMMAND_TAKES,
     );
-    expect(
-      unformattedLinesIn(yield* outputIn(directory, taskStateDirectory, "bun run.ts")),
-    ).toEqual(unformatted.toSorted());
-  }).pipe(Effect.scoped),
-});
-
-export const skipsAFileBelowALinkToADirectoryOutsideThePackage = Task.make({
-  name: "a tracked file whose parent directory is now a symbolic link to a directory outside the package is skipped like a symbolic link, because check passes bun fmt no file with a symbolic link at or above it inside the package",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const { directory, taskStateDirectory } = yield* formattedRepository({
-      "linked/file.ts": UNFORMATTED_VALUE,
-      "src/index.ts": UNFORMATTED_VALUE,
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] src/a-directory-whose-name-is-long-enough-to-make-the-argument-list-long-0/file-0.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/a-directory-whose-name-is-long-enough-to-make-the-argument-list-long-0/file-7500.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/a-directory-whose-name-is-long-enough-to-make-the-argument-list-long-10/file-10000.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/a-directory-whose-name-is-long-enough-to-make-the-argument-list-long-10/file-2500.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/a-directory-whose-name-is-long-enough-to-make-the-argument-list-long-20/file-12500.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/a-directory-whose-name-is-long-enough-to-make-the-argument-list-long-20/file-5000.ts: UnformattedFile: is not formatted",
+      ],
     });
-    yield* gitIn(directory, ["add", "linked"]);
-    const outside = path.join(path.dirname(directory), "outside");
-    yield* fileSystem.makeDirectory(outside);
-    yield* fileSystem.writeFileString(path.join(outside, "file.ts"), UNFORMATTED_VALUE);
-    yield* fileSystem.remove(path.join(directory, "linked"), { recursive: true });
-    yield* fileSystem.symlink(outside, path.join(directory, "linked"));
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(unformattedLinesIn(output)).toEqual(["src/index.ts"]);
   }).pipe(Effect.scoped),
 });
 
-const linkedDirectoriesIn = (
+const replaceDirectoriesWithLinks = (
   directory: string,
-  taskStateDirectory: string,
   targetsByLink: Readonly<Record<string, string>>,
 ) =>
   Effect.gen(function* () {
@@ -793,76 +854,95 @@ const linkedDirectoriesIn = (
       yield* fileSystem.remove(path.join(directory, link), { recursive: true });
       yield* fileSystem.symlink(target, path.join(directory, link));
     }
-    return yield* unformattedFilesBy(directory, taskStateDirectory);
   });
 
-export const listsAFileBehindALinkToADirectoryInThePackageOnce = Task.make({
-  name: "a tracked file whose parent directory is now a relative or absolute symbolic link to a directory in the package is skipped, so check lists the file behind it once, under its own path, as plain bun fmt does",
+export const checkFormatsFilesAtTheirOwnPathsWhenTheIndexOrDiskContainsLinks = Task.make({
+  name: "check skips file and directory symlinks, lists their in-project targets once and formats regular files the index still calls links",
   run: Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const { directory, taskStateDirectory } = yield* formattedRepository({
-      "src/real/x.ts": UNFORMATTED_VALUE,
-      "alias/x.ts": UNFORMATTED_VALUE,
-      "abslink/x.ts": UNFORMATTED_VALUE,
-    });
-    const unformatted = yield* linkedDirectoriesIn(directory, taskStateDirectory, {
+    const project = yield* formattedRepository(
+      {
+        "src/index.ts": UNFORMATTED_VALUE,
+        "src/becomes-a-link.ts": FORMATTED_VALUE,
+        "src/real/x.ts": UNFORMATTED_VALUE,
+        "linked/file.ts": UNFORMATTED_VALUE,
+        "alias/x.ts": UNFORMATTED_VALUE,
+        "abslink/x.ts": UNFORMATTED_VALUE,
+        "upper/x.ts": UNFORMATTED_VALUE,
+        "wcase/x.ts": UNFORMATTED_VALUE,
+      },
+      { "outside.ts": UNFORMATTED_VALUE },
+    );
+    const { directory } = project;
+    const source = path.join(directory, "src");
+    const wasLink = path.join(source, "was-link.ts");
+    yield* fileSystem.symlink("index.ts", wasLink);
+    yield* fileSystem.symlink("index.ts", path.join(source, "inside-link.ts"));
+    yield* fileSystem.symlink("../../outside.ts", path.join(source, "tracked-link.ts"));
+    yield* gitIn(directory, ["add", "src"]);
+    yield* gitIn(directory, ["update-index", "--assume-unchanged", "src/was-link.ts"]);
+    yield* fileSystem.remove(wasLink);
+    yield* fileSystem.writeFileString(wasLink, UNFORMATTED_VALUE);
+    yield* fileSystem.symlink("../../outside.ts", path.join(source, "untracked-link.ts"));
+    yield* fileSystem.remove(path.join(source, "becomes-a-link.ts"));
+    yield* fileSystem.symlink("index.ts", path.join(source, "becomes-a-link.ts"));
+    const outside = path.join(path.dirname(directory), "outside");
+    yield* writtenFiles(outside, { "file.ts": UNFORMATTED_VALUE });
+    yield* replaceDirectoriesWithLinks(directory, {
+      linked: outside,
       alias: "src/real",
-      abslink: path.join(directory, "src/real"),
-    });
-    expect(unformatted.bunFormat).toEqual(["src/real/x.ts"]);
-    expect(unformatted.check).toEqual(unformatted.bunFormat);
-  }).pipe(Effect.scoped),
-});
-
-export const listsAFileBehindALinkSpelledInAnotherCaseOnce = Task.make({
-  name: "a tracked file whose parent directory is now a symbolic link spelled in another case than the directory it reaches is skipped, so check lists what plain bun fmt lists on a case-insensitive file system",
-  run: Effect.gen(function* () {
-    const { directory, taskStateDirectory } = yield* formattedRepository({
-      "src/real/x.ts": UNFORMATTED_VALUE,
-      "upper/x.ts": UNFORMATTED_VALUE,
-      "wcase/x.ts": UNFORMATTED_VALUE,
-    });
-    const unformatted = yield* linkedDirectoriesIn(directory, taskStateDirectory, {
+      abslink: path.join(source, "real"),
       upper: "SRC/REAL",
       wcase: "../REPOSITORY/src/real",
     });
-    expect(unformatted.check).toEqual(["src/real/x.ts"]);
-    expect(unformatted.check).toEqual(unformatted.bunFormat);
+    expect(yield* filesListedByBunAt(directory)).toEqual([
+      "src/index.ts",
+      "src/real/x.ts",
+      "src/was-link.ts",
+    ]);
+    const output = yield* formattingAt(project);
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/real/x.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] src/was-link.ts: UnformattedFile: is not formatted",
+      ],
+    });
   }).pipe(Effect.scoped),
 });
 
-const shimThatRuns = (directory: string, statements: string) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    yield* fileSystem.writeFileString(
-      path.join(directory, "node_modules/@sshkeda/check/index.js"),
-      `${statements}\nexport { FORMAT_CONFIG, lintConfig } from ${yield* encodeJson(PLUGIN)};\n`,
-    );
-  });
-
-const commandInTraceOf = (output: string) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const trace = yield* fileSystem.readFileString(traceFileOf(output));
-    return /"key":"check\.command","value":\{"stringValue":(?<command>"(?:[^"\\]|\\.)*")\}/u.exec(
-      trace,
-    )?.[1];
-  });
-
-export const namesTheCommandOfTheRunWithTheReportedCode = Task.make({
-  name: "when bun fmt runs more than once, the reported exit code is the highest, and the trace names the command of the run that exited with it",
+export const reportsTheHighestFormatterExitCode = Task.make({
+  name: "check reports the highest exit code when one formatter run finds differences and another cannot parse its input",
   run: Effect.gen(function* () {
     const { directory, taskStateDirectory } = yield* formattedRepository({
       "src/index.ts": UNFORMATTED_VALUE,
       "src/broken\nline.ts": "export const VALUE = (;\n",
     });
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(unformattedLinesIn(output)).toEqual(["src/index.ts"]);
-    expect(output).toContain("error: [bun-fmt] ToolExited: bun fmt exited with code 2");
-    expect(yield* commandInTraceOf(output)).toEndWith(
-      String.raw` ./oxfmt.config.ts ./src/broken\nline.ts"`,
-    );
+    const { printed, ...output } = yield* checkOutputWithTranscript({
+      directory,
+      taskStateDirectory,
+      selectors: ["formatting"],
+    });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] src/index.ts: UnformattedFile: is not formatted",
+        "error: [bun-fmt] ToolExited: bun fmt exited with code 2",
+        "error: [bun-fmt] 1 | export const VALUE = (;",
+        "error: [bun-fmt]                           ^",
+        "error: [bun-fmt] error: Unexpected token",
+        String.raw`error: [bun-fmt]     at src/broken\nline.ts:1:23`,
+        "error: [bun-fmt] Error occurred when checking code style in the above files.",
+      ],
+    });
+    const fileSystem = yield* FileSystem.FileSystem;
+    const trace = yield* fileSystem.readFileString(traceFileOf(printed));
+    const command =
+      /"key":"check\.command","value":\{"stringValue":(?<command>"(?:[^"\\]|\\.)*")\}/u.exec(trace)
+        ?.groups?.["command"];
+    expect(command).toEndWith(String.raw` ./oxfmt.config.ts ./src/broken\nline.ts"`);
   }).pipe(Effect.scoped),
 });
 
@@ -881,46 +961,15 @@ export const printsEachStandardErrorOnce = Task.make({
       path.join(directory, "node_modules/@sshkeda/check/index.js"),
       "export const lintConfig = () => ({});\n",
     );
-    const output = yield* outputIn(directory, taskStateDirectory, "bun run.ts");
-    expect(output).toContain("error: [bun-fmt] ToolExited: bun fmt exited with code 1");
-    expect(
-      output
-        .split("\n")
-        .filter((line) =>
-          line.startsWith("error: [bun-fmt] error: Cannot load the configuration file "),
-        ),
-    ).toHaveLength(1);
-  }).pipe(Effect.scoped),
-});
-
-export const passesFilesInTheOrderOfTheListing = Task.make({
-  name: "bun fmt gets ./oxfmt.config.ts once and then the listed files in the order of the listing, the same on every run",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const files = Array.from(
-      { length: 60 },
-      (_slot, index) => `src/file-${String(index).padStart(INDEX_DIGITS, "0")}.ts`,
-    );
-    const { directory, taskStateDirectory } = yield* formattedRepository(
-      Object.fromEntries(files.map((file) => [file, FORMATTED_VALUE])),
-    );
-    const argumentsFile = path.join(path.dirname(directory), "arguments.jsonl");
-    yield* shimThatRuns(
-      directory,
-      `import { appendFileSync } from "node:fs";\nappendFileSync(${yield* encodeJson(argumentsFile)}, JSON.stringify(process.argv.filter((argument) => argument.startsWith("./"))) + "\\n");`,
-    );
-    const outputs = yield* Effect.forEach(Array.from({ length: RUN_COUNT }), () =>
-      outputIn(directory, taskStateDirectory, "bun run.ts"),
-    );
-    expect(outputs).toEqual(["passed", "passed", "passed"]);
-    const runs = (yield* fileSystem.readFileString(argumentsFile))
-      .split("\n")
-      .filter((line) => line !== "");
-    const expected = yield* encodeJson(
-      ["oxfmt.config.ts", ".gitignore", "package.json", ...files].map((file) => `./${file}`),
-    );
-    expect(runs.length).toBeGreaterThanOrEqual(RUN_COUNT);
-    expect([...new Set(runs)]).toEqual([expected]);
+    const output = yield* formattingAt({ directory, taskStateDirectory });
+    expect(output).toEqual({
+      ...BUN_FORMAT_FAILED,
+      diagnostics: [
+        "error: [bun-fmt] ToolExited: bun fmt exited with code 1",
+        "error: [bun-fmt] error: Cannot load the configuration file <project>/oxfmt.config.ts:",
+        "error: [bun-fmt] SyntaxError: Export named 'FORMAT_CONFIG' not found in module '<project>/node_modules/@sshkeda/check/index.js'.",
+        "error: [bun-fmt] Bun v<version> (<platform>)",
+      ],
+    });
   }).pipe(Effect.scoped),
 });

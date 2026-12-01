@@ -1,13 +1,12 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
-import { Schema } from "effect";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { decodeRuleOptions, ruleOptionsJsonSchema } from "./describe-and-decode-rule-options.ts";
 import { serviceFactoryOf } from "./match-effect-service-factories.ts";
 
-const SERVICE_OPTIONS = Schema.Struct({
-  services: Schema.optionalKey(Schema.Array(Schema.String)),
-});
+const { declarations, unusedGrants } = RULE_REGISTRY.serviceRules;
+const serviceSchema = ruleOptionsJsonSchema(RULE_REGISTRY.serviceOptions);
 
 const serviceNameAbove = (
   child: ESTree.Node,
@@ -39,19 +38,10 @@ const serviceNameAbove = (
 const declaredServiceName = (factory: ESTree.Node) => serviceNameAbove(factory, factory.parent);
 
 const grantedServices = (options: readonly unknown[]) =>
-  decodeRuleOptions(SERVICE_OPTIONS, options)?.services;
+  decodeRuleOptions(RULE_REGISTRY.serviceOptions, options)?.services;
 
 export const noServiceDeclarations = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      service: "Context.{{factory}} declares service {{name}} outside a services file",
-      anonymousService: "Context.{{factory}} declares a service outside a services file",
-      unlisted: "Context.{{factory}} declares unlisted service {{name}}",
-      unnamed: "Context.{{factory}} declares a service without a class name",
-    },
-    schema: ruleOptionsJsonSchema(SERVICE_OPTIONS),
-  },
+  meta: { ...declarations.meta, schema: serviceSchema },
   create(context) {
     const granted = grantedServices(context.options);
     const checkFactory = (node: ESTree.Node) => {
@@ -77,13 +67,7 @@ export const noServiceDeclarations = defineRule({
 });
 
 export const noUnusedServiceGrants = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      missing: "granted service {{name}} is not declared here",
-    },
-    schema: ruleOptionsJsonSchema(SERVICE_OPTIONS),
-  },
+  meta: { ...unusedGrants.meta, schema: serviceSchema },
   create(context) {
     const granted = grantedServices(context.options) ?? [];
     const declared = new Set<string>();

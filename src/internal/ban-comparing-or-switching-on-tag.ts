@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   importedExpression,
   isGlobalReference,
@@ -8,15 +9,13 @@ import {
   resolvedVariable,
 } from "./resolve-what-an-expression-imports.ts";
 
-const COMPARISONS: ReadonlySet<string> = new Set(["===", "!==", "==", "!="]);
-const SAME_VALUE = "is";
-const MEMBERSHIP = "includes";
+const { COMPARISONS, SAME_VALUE, MEMBERSHIP } = RULE_REGISTRY.tagBranching.patterns;
 
 const isTagKey = (key: ESTree.Node, computed: boolean) =>
   computed
-    ? key.type === "Literal" && key.value === "_tag"
-    : (key.type === "Identifier" && key.name === "_tag") ||
-      (key.type === "Literal" && key.value === "_tag");
+    ? key.type === "Literal" && key.value === RULE_REGISTRY.manualTag.tagKey
+    : (key.type === "Identifier" && key.name === RULE_REGISTRY.manualTag.tagKey) ||
+      (key.type === "Literal" && key.value === RULE_REGISTRY.manualTag.tagKey);
 
 const isTagRead = (node: ESTree.Node): boolean =>
   node.type === "ChainExpression"
@@ -59,12 +58,7 @@ const isPlatformSystemErrorOptions = (node: ESTree.Node, sourceCode: SourceCode)
 };
 
 export const noManualTag = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      construction: "`_tag` is written by hand",
-    },
-  },
+  meta: RULE_REGISTRY.manualTag.meta,
   create(context) {
     return {
       ObjectExpression(node) {
@@ -103,14 +97,7 @@ const isDestructuredTag = (node: ESTree.Node, sourceCode: SourceCode) => {
 };
 
 export const noTagBranching = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      comparison: "`_tag` is compared",
-      switch: "`_tag` is switched on",
-      catchTag: "`_tag` is branched on inside an Effect catch",
-    },
-  },
+  meta: RULE_REGISTRY.tagBranching.meta,
   create(context) {
     const branch = (node: ESTree.Node, messageId: "comparison" | "switch") => {
       context.report({ node, messageId: insideEffectCatch(node) ? "catchTag" : messageId });

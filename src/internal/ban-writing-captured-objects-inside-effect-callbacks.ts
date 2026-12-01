@@ -1,37 +1,16 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+import { typedLintEvidenceFor } from "./read-typed-lint-evidence.ts";
 import {
   constantValue,
-  effectModuleOperation,
   isAssignmentTarget,
   resolvedVariable,
   unwrappedExpression,
 } from "./resolve-what-an-expression-imports.ts";
 
-const FUNCTION_TYPES: ReadonlySet<string> = new Set([
-  "ArrowFunctionExpression",
-  "FunctionDeclaration",
-  "FunctionExpression",
-]);
-
-const EFFECT_MODULES_THAT_RUN_CALLBACKS = [
-  "Effect",
-  "Stream",
-  "Layer",
-  "Schedule",
-  "Sink",
-  "Channel",
-] as const;
-
-const TRANSPARENT_WRAPPERS: ReadonlySet<string> = new Set([
-  "ChainExpression",
-  "TSAsExpression",
-  "TSNonNullExpression",
-  "TSSatisfiesExpression",
-  "TSInstantiationExpression",
-  "TSTypeAssertion",
-]);
+const { FUNCTION_TYPES, TRANSPARENT_WRAPPERS } = RULE_REGISTRY.sharedHolders.patterns;
 
 const enclosingFunctionOf = (node: ESTree.Node): ESTree.Node | null => {
   const { parent } = node;
@@ -62,37 +41,6 @@ const isWritten = (member: ESTree.MemberExpression) => {
   const { parent } = target;
   const isDeleted = parent?.type === "UnaryExpression" && parent.operator === "delete";
   return isDeleted || parent?.type === "UpdateExpression" || isAssignmentTarget(target);
-};
-
-const CURRIED_EFFECT_FUNCTIONS: ReadonlySet<string> = new Set(["Effect.fn", "Effect.fnUntraced"]);
-
-const LAYER_PREFIX = "Layer.";
-
-const CONTEXT_RUNNER_SUFFIX = "With";
-
-const PREDICATE = /^is[A-Z]/u;
-
-const effectOperationNamed = (callee: ESTree.Node, sourceCode: SourceCode) =>
-  EFFECT_MODULES_THAT_RUN_CALLBACKS.flatMap((moduleName) => {
-    const operation = effectModuleOperation(callee, sourceCode, moduleName);
-    return operation === undefined ? [] : [`${moduleName}.${operation}`];
-  }).at(0);
-
-const effectOperationOf = (callee: ESTree.Node, sourceCode: SourceCode): string | undefined => {
-  const called = unwrappedExpression(callee);
-  if (called.type === "CallExpression") {
-    const curried = effectOperationNamed(called.callee, sourceCode);
-    const isCurriedEffectFunction =
-      curried !== undefined &&
-      (CURRIED_EFFECT_FUNCTIONS.has(curried) ||
-        curried.startsWith(LAYER_PREFIX) ||
-        curried.endsWith(CONTEXT_RUNNER_SUFFIX));
-    return isCurriedEffectFunction ? curried : undefined;
-  }
-  const operation = effectOperationNamed(called, sourceCode);
-  const name = operation?.split(".").at(-1) ?? "";
-  const isPredicate = PREDICATE.test(name);
-  return isPredicate ? undefined : operation;
 };
 
 const callReceiving = (callback: ESTree.Node): ESTree.CallExpression | undefined => {
@@ -146,6 +94,7 @@ const effectOperationRunning = (
   write: ESTree.Node,
   declarer: ESTree.Node | null,
   sourceCode: SourceCode,
+  callbackCall: ReadonlyMap<string, string>,
 ): string | undefined => {
   const writer = enclosingFunctionOf(write);
   const isOutsideEveryCapturingFunction = writer === null || writer === declarer;
@@ -154,20 +103,21 @@ const effectOperationRunning = (
   }
   const operation = [writer, ...namedReferencesOf(writer, sourceCode)]
     .map((callback) => callReceiving(callback))
-    .flatMap((call) => (call === undefined ? [] : [effectOperationOf(call.callee, sourceCode)]))
+    .flatMap((call) => (call === undefined ? [] : [callbackCall.get(call.range.join(":"))]))
     .find((found) => found !== undefined);
-  return operation ?? effectOperationRunning(writer, declarer, sourceCode);
+  return operation ?? effectOperationRunning(writer, declarer, sourceCode, callbackCall);
 };
 
 export const noSharedHolders = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      captured:
-        "{{name}} is written inside a function passed to {{operation}}, which can run it concurrently or later; hold that state in a Ref",
-    },
-  },
+  meta: RULE_REGISTRY.sharedHolders.meta,
   create(context) {
+    const callbacks = typedLintEvidenceFor(context)?.effectCallbacks ?? [];
+    if (callbacks.length === 0) {
+      return {};
+    }
+    const callbackCall = new Map(
+      callbacks.map(([start, end, operation]) => [`${start}:${end}`, operation] as const),
+    );
     const reported = new Set<ESTree.Node>();
     return {
       MemberExpression(member) {
@@ -195,6 +145,7 @@ export const noSharedHolders = defineRule({
           member,
           enclosingFunctionOf(declaration.name),
           context.sourceCode,
+          callbackCall,
         );
         if (operation !== undefined) {
           reported.add(declaration.name);

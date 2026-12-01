@@ -1,43 +1,30 @@
 import type { Context, CreateRule, ESTree } from "@oxlint/plugins";
 
-import { EFFECT_OPERATION_RULES } from "../shared/lint-rule-messages-and-patterns.ts";
+import type { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { effectModuleOperation, moduleExportName } from "./resolve-what-an-expression-imports.ts";
 
 const EFFECT_SUBPATH = "effect/";
 
-const operationsByModule = (operations: Readonly<Record<string, readonly string[]>>) =>
-  new Map(
-    Object.entries(operations).map(([moduleName, names]) => [moduleName, new Set(names)] as const),
-  );
-
-export const effectOperationRule = (ruleName: keyof typeof EFFECT_OPERATION_RULES) => {
-  const rule = EFFECT_OPERATION_RULES[ruleName];
-  const bannedOperations = [["operation", operationsByModule(rule.operations)]] as const;
-  const bannedModules: ReadonlySet<string> = new Set(
-    bannedOperations.flatMap(([, operations]) => [...operations.keys()]),
+export const effectOperationRule = (
+  rule: (typeof RULE_REGISTRY.effectOperations)[keyof typeof RULE_REGISTRY.effectOperations],
+) => {
+  const operations: Readonly<Record<string, readonly string[]>> = rule.operations;
+  const bannedOperations = new Map<string, ReadonlySet<string>>(
+    Object.entries(operations).map(([moduleName, names]) => [moduleName, new Set(names)]),
   );
   return {
-    meta: {
-      type: "problem",
-      messages: {
-        operation: "{{moduleName}}.{{operation}} is banned",
-      },
-    },
+    meta: rule.meta,
     create(context: Pick<Context, "report" | "sourceCode">) {
       const report = (node: ESTree.Node, moduleName: string, operation: string | undefined) => {
-        if (operation === undefined) {
-          return;
-        }
-        const banned = bannedOperations.find(
-          ([, operations]) => operations.get(moduleName)?.has(operation) === true,
-        );
-        if (banned !== undefined) {
-          context.report({ node, messageId: banned[0], data: { moduleName, operation } });
+        const isBanned =
+          operation !== undefined && bannedOperations.get(moduleName)?.has(operation) === true;
+        if (isBanned) {
+          context.report({ node, messageId: "operation", data: { moduleName, operation } });
         }
       };
       return {
         MemberExpression(node) {
-          for (const moduleName of bannedModules) {
+          for (const moduleName of bannedOperations.keys()) {
             report(node, moduleName, effectModuleOperation(node, context.sourceCode, moduleName));
           }
         },
@@ -46,7 +33,9 @@ export const effectOperationRule = (ruleName: keyof typeof EFFECT_OPERATION_RULE
             ? node.source.value.slice(EFFECT_SUBPATH.length)
             : undefined;
           const isValueImportOfABannedModule =
-            node.importKind !== "type" && moduleName !== undefined && bannedModules.has(moduleName);
+            node.importKind !== "type" &&
+            moduleName !== undefined &&
+            bannedOperations.has(moduleName);
           if (!isValueImportOfABannedModule) {
             return;
           }

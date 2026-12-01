@@ -1,8 +1,8 @@
 # How to Make Check Pass
 
-Each rule removes one way to write code that is wrong, hidden or hard to change, so one correct way stays.
+Fix the cause of each failure and keep the code simple. Use a grant only for an unavoidable exception. [How to Grant a Permission](how-to-grant-a-permission.md) lists each grant.
 
-Fix the cause of each failure and keep the code simple. Use a grant only for an unavoidable exception. [How to Grant a Permission](how-to-grant-a-permission.md) lists each grant and what it allows.
+Check may not catch every violation of these principles. Review your code against this guide.
 
 Each rule serves one of three goals.
 
@@ -18,16 +18,17 @@ TypeScript knows the true type of every value. Each type has one source, and dat
 
 You can see what the program does and why it fails. Every failure has a name and goes to a caller. Risky access is visible and limited.
 
-- Handle a forked effect's failure before the fork, or keep the fiber and join it.
+- Fork only in a file granted `handlesEveryFailure`. Keep the fiber of a fork that can fail and join it with `yield* Fiber.join(fiber)`.
 - Wrap a Promise in `Effect.tryPromise` and `yield*` it instead of using `await`.
-- Return a fixed value only for the one failure you expect, such as a file that isn't there. Let every other failure fail.
+- Return a fixed value only for the one failure you expect, and name it, as in `Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(""))`. A fixed value from a `catchTag` on an error an installed package declares needs `fallsBackToFixedValues`.
+- In a finalizer, log a failed cleanup instead of returning a fixed value, as in `Effect.catchTag("PlatformError", (error) => Effect.logWarning("cleanup failed", error))`.
+- Wait for an event instead of retrying. When there is none, grant `pollsWithADeadline`, retry on a schedule such as `Schedule.spaced("100 millis")` and end the wait with a deadline such as `Effect.timeout("5 seconds")`.
 - Name errors so they say what went wrong.
 
 ### Make program output clear
 
 - Follow Git and uv's style. Say what failed, name the affected file or value and explain the cause.
-- Give the reader enough context to choose a fix.
-- Put a fix in the message only when it is concrete and takes no thought, such as a command to paste and run or the exact code to write. Leave out any fix that needs a decision.
+- Give the reader enough context to choose a fix. Add a fix only when it takes no thought, such as a command to paste and run.
 - Report each cause once. Put the main failure first, supporting details below it and internal debugging details in the trace.
 - Preserve useful messages from underlying tools, including error codes and exact names.
 - Write short, full sentences. Use periods instead of semicolons between sentences.
@@ -41,8 +42,14 @@ The code has one shape. Values do not change after they are made. Names stay tru
 - Write each fact or decision once and derive the rest from it.
 - Give each value a name that says what it holds.
 - Keep code near the files that use it. Extract shared code when other files need it.
-- Read a fact from where a tool states it, such as an error's fields, a command's exit code or its JSON output. Text written for people changes between releases, and code that searches it breaks quietly when it does.
-- Write a job that moves through stages as an explicit state machine, with one tagged case per stage in one union, so the job is always in exactly one stage.
+- Read a fact from where a tool states it, such as an error's fields or an exit code, not from text written for people.
+- Write a module path as `new URL("worker.ts", import.meta.url)`, so Task can follow it. Don't build it from `import.meta.path` or `import.meta.dir`.
+- Write a job that moves through stages as one tagged union, with one case per stage.
+- Make Effect state with its effectful constructor, as in `yield* Ref.make(0)` or `yield* Deferred.make<string>()`.
+- Hold state that lives as long as the process in a service, and build its layer at the program start.
+- Provide each layer where the program starts: in a task's `run`, or in the call that starts the program, such as `BunRuntime.runMain`.
+- In a test, provide each case's fakes, such as `TestClock.layer()`, in the `run` of its `Task.make`. A helper may provide only when its result is the whole `run`.
+- A provide anywhere inside that `run` passes, even on one step.
 
 ## Decide if a rule is worth it
 

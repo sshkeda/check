@@ -2,7 +2,7 @@ import { Effect, FileSystem, Option } from "effect";
 
 import { directoryHolding } from "../../../shared/match-file-names-and-path-prefixes.ts";
 import {
-  namedPackageManifestIn,
+  packageManifestIn,
   namesASymlinkLoop,
   namesNoManifest,
   unreadableManifestReason,
@@ -41,13 +41,25 @@ const manifestBytesAt = (manifestFile: string) =>
     }),
   ).pipe(Effect.mapError((error) => unreadableManifestReason(error.reason.cause)));
 
-export const namedPackageManifestAt = (manifestFile: string) =>
+export const packageManifestAt = (manifestFile: string) =>
   manifestBytesAt(manifestFile).pipe(
     Effect.flatMap(
       Option.match({
         onNone: () => Effect.succeedNone,
-        onSome: (bytes) => Effect.fromResult(namedPackageManifestIn(bytes)),
+        onSome: (bytes) => Effect.fromResult(packageManifestIn(bytes)).pipe(Effect.asSome),
       }),
     ),
     Effect.mapError((reason) => new PackageManifestUnreadable({ location: manifestFile, reason })),
   );
+
+export const namedPackageManifestAt = (manifestFile: string) =>
+  packageManifestAt(manifestFile).pipe(
+    Effect.map(
+      Option.flatMap(({ name, hasExports }) =>
+        name === undefined ? Option.none() : Option.some({ name, hasExports }),
+      ),
+    ),
+  );
+
+export const packageScopeManifestAt = (manifestFile: string, manifestAt = packageManifestAt) =>
+  manifestAt(manifestFile).pipe(Effect.map(Option.filter(({ name }) => name !== undefined)));

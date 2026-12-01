@@ -2,7 +2,8 @@ import { Array as Arrays, Effect, FileSystem, Path } from "effect";
 
 import { FORMAT_CONFIG_FILE } from "../../../../../shared/config-file-names.ts";
 import { printableError } from "../../../../../shared/format-reported-failures.ts";
-import { enclosingDirectoriesOf } from "../../../shared/classify-files-by-role.ts";
+import { enclosingDirectoriesOf } from "../../../../../shared/match-file-names-and-path-prefixes.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import { encodeJson } from "../../../shared/encode-compact-json.ts";
 import { isSymbolicLink } from "../../../shared/find-symbolic-links.ts";
 import {
@@ -14,22 +15,16 @@ import {
   mergedExit,
   runTool,
 } from "../../../shared/run-tools-and-decode-their-reports.ts";
-import { UnformattedFile } from "./unformatted-file-errors.ts";
 
-const BUN_FORMAT = "bun fmt";
-
-const BUN_FORMAT_TASK = "bun-fmt";
-
-const LISTED_FILE_SEPARATOR = "\n";
-
-const BUN_FORMAT_ARGUMENTS = [
-  "fmt",
-  `--config=${FORMAT_CONFIG_FILE}`,
-  "--disable-nested-config",
-  "--list-different",
-] as const;
-
-const CONTROL_CHARACTER = /\p{Cc}/u;
+const {
+  check: BUN_FORMAT_TASK,
+  tool: BUN_FORMAT,
+  arguments: BUN_FORMAT_ARGUMENTS,
+  differencesFound: DIFFERENCES_FOUND,
+  listedFileSeparator: LISTED_FILE_SEPARATOR,
+  controlCharacter: CONTROL_CHARACTER,
+  UnformattedFile,
+} = RULE_REGISTRY.formatResults;
 
 const filesBunFormatFormatsAmong = (checkedProject: string, files: readonly string[]) =>
   Effect.gen(function* () {
@@ -76,12 +71,15 @@ const listedLinesOf = (standardOutput: string) => {
   return output === "" ? [] : output.split(LISTED_FILE_SEPARATOR);
 };
 
-const filesListedInARunOfOneFileNotPrintedOnOneLine = (file: string, standardOutput: string) =>
-  [FORMAT_CONFIG_FILE, file].filter((listed) =>
+const filesListedInARunOfOneFileNotPrintedOnOneLine = (file: string, standardOutput: string) => {
+  const isFileListed = standardOutput.includes(file);
+  const outputBesideTheFile = isFileListed ? standardOutput.replace(file, "") : standardOutput;
+  return [FORMAT_CONFIG_FILE, file].filter((listed) =>
     listed === file
-      ? standardOutput.includes(file)
-      : listedLinesOf(standardOutput).includes(FORMAT_CONFIG_FILE),
+      ? isFileListed
+      : listedLinesOf(outputBesideTheFile).includes(FORMAT_CONFIG_FILE),
   );
+};
 
 const formatArgumentOf = (file: string) => `./${file}`;
 
@@ -146,13 +144,17 @@ export const unformattedFilesAmong = (checkedProject: string, packageFiles: read
       quietViolations(BUN_FORMAT_TASK),
     );
     if (report.exited !== undefined) {
+      const violations = yield* Effect.forEach(report.unformatted, unformattedFileOf);
+      const onlyListsDifferences =
+        report.exited.code === DIFFERENCES_FOUND &&
+        report.exited.standardError.trim() === "" &&
+        Arrays.isReadonlyArrayNonEmpty(violations);
       return yield* failQuietly(
         BUN_FORMAT_TASK,
         report.exited,
-        Arrays.append(
-          yield* Effect.forEach(report.unformatted, unformattedFileOf),
-          printableError(report.exited),
-        ),
+        onlyListsDifferences
+          ? violations
+          : Arrays.append(violations, printableError(report.exited)),
       );
     }
   });

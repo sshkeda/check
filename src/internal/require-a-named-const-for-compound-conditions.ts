@@ -1,7 +1,9 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const JOINING_OPERATORS: ReadonlySet<string> = new Set(["&&", "||"]);
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+
+const { JOINING_OPERATORS } = RULE_REGISTRY.compoundConditions.patterns;
 
 const unwrappedNegation = (node: ESTree.Expression): ESTree.Expression => {
   const isNegation = node.type === "UnaryExpression" && node.operator === "!";
@@ -9,12 +11,7 @@ const unwrappedNegation = (node: ESTree.Expression): ESTree.Expression => {
 };
 
 export const noUnnamedCompoundConditions = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      unnamed: "{{test}} condition joins checks with {{operator}} without a name",
-    },
-  },
+  meta: RULE_REGISTRY.compoundConditions.meta,
   create(context) {
     const reportUnnamed = (test: ESTree.Expression, testKind: "if" | "ternary") => {
       const condition = unwrappedNegation(test);

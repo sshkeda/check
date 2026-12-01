@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   constantValue,
   effectModuleOperation,
@@ -223,12 +224,7 @@ const predicateMayWait = (predicate: ESTree.Node, sourceCode: SourceCode) => {
 };
 
 export const noInstantRetries = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      instant: "{{usage}} retries at once, with no wait between attempts",
-    },
-  },
+  meta: RULE_REGISTRY.instantRetries.meta,
   create(context) {
     const retryOf = (callee: ESTree.Node) =>
       RETRYING_MODULES.flatMap((moduleName) => {

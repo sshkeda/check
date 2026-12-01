@@ -16,3 +16,22 @@ export const LAYOUT_DIRECTORY_NAMES: ReadonlySet<string> = new Set([
   SHARED_DIRECTORY_NAME,
   INTERNAL_DIRECTORY_NAME,
 ]);
+
+export const directoryOf = (path: string) => path.split("/").slice(0, -1).join("/");
+
+export const enclosingDirectoriesOf = (path: string) => {
+  const segments = directoryOf(path)
+    .split("/")
+    .filter((segment) => segment !== "");
+  return segments.map((_segment, index) => segments.slice(0, index + 1).join("/"));
+};
+
+export const directoriesNestedInLayoutDirectoriesOf = (path: string) =>
+  enclosingDirectoriesOf(path).filter((directory) =>
+    LAYOUT_DIRECTORY_NAMES.has(fileNameOf(directoryOf(directory))),
+  );
+
+const RELATIVE_SPECIFIER = /^\.{1,2}\//u;
+
+export const isFileSpecifier = (specifier: string) =>
+  RELATIVE_SPECIFIER.test(specifier) || specifier.startsWith("/");

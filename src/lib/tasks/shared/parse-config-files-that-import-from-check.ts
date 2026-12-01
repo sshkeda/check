@@ -2,16 +2,8 @@ import { Effect, FileSystem, Option, Path, Result } from "effect";
 import { parseSync } from "oxc-parser";
 import type { ExportDefaultDeclaration, ImportDeclaration, Program } from "oxc-parser";
 
+import type { CONFIG_FILE_VIOLATION } from "../../../shared/check-config-errors.ts";
 import {
-  FORMAT_CONFIG_BINDING,
-  FORMAT_CONFIG_FILE,
-  LINT_CONFIG_FILE,
-} from "../../../shared/config-file-names.ts";
-import { lineNumbersIn } from "./count-the-line-of-an-offset.ts";
-import { runtimeModuleResolver } from "./create-the-module-resolver.ts";
-import type { CONFIG_FILE_VIOLATION } from "./project-config-and-tool-errors.ts";
-import {
-  CHECK_PACKAGE,
   ConfigFileExportsSomethingElse,
   ConfigFileHoldsOtherStatement,
   ConfigFileHoldsSomethingElse,
@@ -20,24 +12,33 @@ import {
   ConfigFileMissingDefaultExport,
   ConfigFileMissingImport,
   ConfigFileUnparsable,
-  ModuleRequestUnresolvable,
-} from "./project-config-and-tool-errors.ts";
+} from "../../../shared/check-config-errors.ts";
+import {
+  CHECK_PACKAGE,
+  FORMAT_CONFIG_BINDING,
+  FORMAT_CONFIG_FILE,
+  LINT_CONFIG_FILE,
+} from "../../../shared/config-file-names.ts";
+import { ModuleRequestUnresolvable } from "../../../shared/project-input-errors.ts";
+import { lineNumbersIn } from "./count-the-line-of-an-offset.ts";
+import { runtimeModuleResolver } from "./create-the-module-resolver.ts";
 import { namedPackageManifestAt } from "./read-named-package-manifests.ts";
 import { realPathOf } from "./resolve-absolute-paths.ts";
 
-export const LINT_CONFIG = {
+const LINT_CONFIG = {
   file: LINT_CONFIG_FILE,
   binding: "lintConfig",
   argumentShapes: ["{ ... }"],
 } as const;
 
-export const FORMAT_CONFIG = {
+const FORMAT_CONFIG = {
   file: FORMAT_CONFIG_FILE,
   binding: FORMAT_CONFIG_BINDING,
   argumentShapes: undefined,
 } as const;
 
 const INSTALLED_PACKAGES_DIRECTORY = "node_modules";
+const MISSING_RESOLVER_TSCONFIG = /^Tsconfig not found (?<file>.+)$/u;
 
 const defaultExportOf = (config: typeof FORMAT_CONFIG | typeof LINT_CONFIG) =>
   config.argumentShapes === undefined
@@ -171,7 +172,7 @@ const shapeViolationsOf = (
       ];
 };
 
-export const parsedConfigFile = (
+const parsedConfigFile = (
   config: Parameters<typeof defaultExportOf>[0],
   file: string,
   text: string,
@@ -197,22 +198,6 @@ export const parsedConfigFile = (
     lineOf,
   });
 };
-
-export const isFormatConfigTextRefusedIn = (directory: string) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const configFile = path.join(directory, FORMAT_CONFIG.file);
-    if (!(yield* fileSystem.exists(configFile))) {
-      return false;
-    }
-    const parsed = parsedConfigFile(
-      FORMAT_CONFIG,
-      FORMAT_CONFIG.file,
-      yield* fileSystem.readFileString(configFile),
-    );
-    return Result.isFailure(parsed) || parsed.success.violations.length > 0;
-  });
 
 const isCheckPackage = (packageManifest: string | undefined, projectDirectory: string) =>
   Effect.gen(function* () {
@@ -251,11 +236,20 @@ const importViolationsOf = (
         new ModuleRequestUnresolvable({ request, importingFile: location, reason: String(cause) }),
     });
     if (resolved.path === undefined) {
+      const reason = resolved.error ?? "the resolver returned no file and no error";
+      const missing = MISSING_RESOLVER_TSCONFIG.exec(reason)?.groups?.["file"];
+      const isMissingConfigPath = missing !== undefined && path.isAbsolute(missing);
+      if (isMissingConfigPath) {
+        const configFile = missing.endsWith(".json")
+          ? missing
+          : path.join(missing, "tsconfig.json");
+        return [new ConfigFileMissing({ file: path.relative(projectDirectory, configFile) })];
+      }
       return [
         new ModuleRequestUnresolvable({
           request,
           importingFile: location,
-          reason: resolved.error ?? "the resolver returned no file and no error",
+          reason,
         }),
       ];
     }
@@ -272,24 +266,31 @@ const importViolationsOf = (
     ];
   });
 
-export const parsedConfigFileIn = (
-  directory: string,
-  config: Parameters<typeof defaultExportOf>[0],
-) =>
+const readConfigTextIn = (directory: string, config: Parameters<typeof defaultExportOf>[0]) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const configFile = path.join(directory, config.file);
     if (!(yield* fileSystem.exists(configFile))) {
+      return Option.none();
+    }
+    return Option.some(
+      parsedConfigFile(config, config.file, yield* fileSystem.readFileString(configFile)),
+    );
+  });
+
+const checkConfigImport = (
+  directory: string,
+  config: Parameters<typeof defaultExportOf>[0],
+  text: Option.Option<ReturnType<typeof parsedConfigFile>>,
+) =>
+  Effect.gen(function* () {
+    if (Option.isNone(text)) {
       return Result.fail<readonly (typeof CONFIG_FILE_VIOLATION.Type)[]>([
         new ConfigFileMissing({ file: config.file }),
       ]);
     }
-    const parsed = parsedConfigFile(
-      config,
-      config.file,
-      yield* fileSystem.readFileString(configFile),
-    );
+    const parsed = text.value;
     if (Result.isFailure(parsed)) {
       return parsed;
     }
@@ -306,4 +307,27 @@ export const parsedConfigFileIn = (
         ...(yield* importViolationsOf(config, directory, bindingImport, lineOf)),
       ],
     });
+  });
+
+export const parsedLintConfigIn = (directory: string) =>
+  readConfigTextIn(directory, LINT_CONFIG).pipe(
+    Effect.flatMap((text) => checkConfigImport(directory, LINT_CONFIG, text)),
+  );
+
+export const readFormatConfigIn = (directory: string) =>
+  Effect.gen(function* () {
+    const text = yield* readConfigTextIn(directory, FORMAT_CONFIG);
+    const textRefused = Option.exists(
+      text,
+      (parsed) => Result.isFailure(parsed) || parsed.success.violations.length > 0,
+    );
+    const checked = yield* Effect.cached(checkConfigImport(directory, FORMAT_CONFIG, text));
+    const refused = checked.pipe(
+      Effect.map(
+        (parsed) =>
+          Option.isSome(text) && (Result.isFailure(parsed) || parsed.success.violations.length > 0),
+      ),
+      Effect.catchTag("ModuleRequestUnresolvable", () => Effect.succeed(true)),
+    );
+    return { textRefused, checked, refused } as const;
   });

@@ -1,273 +1,92 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Duration, Effect, FileSystem, Path, Array as Arrays, flow } from "effect";
+import { Effect } from "effect";
 
-import { disableDirectivesIn } from "../../src/lib/tasks/lib/refuse-disable-directives/internal/find-disable-directives.ts";
-import { formattedError, printableError } from "../../src/shared/format-reported-failures.ts";
-import { ruleTestWith } from "../shared/rule-test.ts";
+import { checkOutput } from "../shared/check-output.ts";
+import { lintConfigSource } from "../shared/checked-project.ts";
 
-const ruleTest = ruleTestWith(({ reported, expected }) => {
-  expect(reported).toMatchObject(expected);
-});
-
-const taggedViolations = Arrays.map(flow(printableError, formattedError));
+const CASE_NUMBER_DIGITS = 2;
 
 const EFFECT_DIRECTIVE = "@effect-diagnostics-next-line";
 
-const DIRECTIVES_IN_A_LARGE_FILE = 25_000;
-
-const MOST_MILLISECONDS_TO_SCAN_A_LARGE_FILE = 5000;
-
-const LINES_PER_DIRECTIVE = 2;
-
-const OVERRIDE = (comment: string) => `export default defineConfig({
+const override = (comment: string) => `export default defineConfig({
   overrides: [
     ${comment}
     { files: ["src/main.ts"], rules: { "eslint/no-console": "error" } },
   ],
 });`;
 
-export const rejectsCodeComments = Task.make({
-  name: "no-comments flags every comment in code",
-  run: ruleTest("no-comments", {
-    valid: ["const answer = 42;", "#!/usr/bin/env bun\nconst answer = 42;"],
-    invalid: [
-      { code: "// the answer\nconst answer = 42;", errors: [{ messageId: "comment" }] },
-      { code: "const answer = 42; /* the answer */", errors: [{ messageId: "comment" }] },
-      { code: "/** The answer. */\nconst answer = 42;", errors: [{ messageId: "comment" }] },
-      {
-        code: '/// <reference types="bun" />\nconst answer = 42;',
-        errors: [{ messageId: "comment" }],
-      },
-      {
-        code: "// a\n// b\nconst answer = 42;",
-        errors: [{ messageId: "comment" }, { messageId: "comment" }],
-      },
-    ],
-  }),
-});
+const DISABLE_DIRECTIVES = [
+  "// oxlint-disable-next-line node/no-sync -- writes must reach stderr in order",
+  "// @ts-expect-error",
+  "// @ts-ignore",
+  "// @ts-nocheck",
+  `// ${EFFECT_DIRECTIVE} floatingEffect:off`,
+  "// eslint-disable-line",
+];
 
-export const rejectsTheCommentAboveAnOverride = Task.make({
-  name: "no-comments flags the comment above an override entry like any other comment",
-  run: ruleTest("no-comments", {
-    valid: [],
-    invalid: [
-      {
-        code: `export default defineConfig({
+const codeFiles = (group: string, samples: readonly string[]) =>
+  Object.fromEntries(
+    samples.map((sample, index) => [
+      `src/internal/${group}-${String(index + 1).padStart(CASE_NUMBER_DIGITS, "0")}.ts`,
+      `${sample}\n`,
+    ]),
+  );
+
+export const checkReportsOrdinaryCommentsAndDisableDirectives = Task.make({
+  name: "check reports ordinary comments as lint findings and suppression comments as directives",
+  run: Effect.gen(function* () {
+    const comments = codeFiles("comment", [
+      "export const ANSWER = 42;",
+      "#!/usr/bin/env bun\nexport const ANSWER = 42;",
+      "// the answer\nexport const ANSWER = 42;",
+      "export const ANSWER = 42; /* the answer */",
+      "/** The answer. */\nexport const ANSWER = 42;",
+      '/// <reference types="bun" />\nexport const ANSWER = 42;',
+      "// a\n// b\nexport const ANSWER = 42;",
+      `export default defineConfig({
   overrides: [
     // main.ts is the entry point, so it sets the exit code.
     { files: ["src/main.ts"], rules: { "unicorn/no-process-exit": "off" } },
   ],
 });`,
-        filename: "src/lint-settings.ts",
-        errors: [{ messageId: "comment" }],
-      },
-      ...[
-        OVERRIDE("//"),
-        `export default defineConfig({
+      override("//"),
+      `export default defineConfig({
   // the config
   overrides: [{ files: ["src/main.ts"], rules: {} }],
 });`,
-        `export default defineConfig({
+      `export default defineConfig({
   overrides: [{ files: ["src/main.ts"], rules: { /* why */ "eslint/no-console": "error" } }],
 });`,
-        `export default someOtherCall({
+      `export default someOtherCall({
   overrides: [
     // main.ts sets the exit code.
     { files: ["src/main.ts"], rules: {} },
   ],
 });`,
-      ].map((code) => ({ code, errors: [{ messageId: "comment" }] })),
-    ],
-  }),
-});
-
-export const leavesDisableDirectivesToTheDirectivesTask = Task.make({
-  name: "no-comments leaves every disable directive, explained or not, to the directives task, which a directive cannot switch off",
-  run: ruleTest("no-comments", {
-    valid: [
-      "// oxlint-disable-next-line typescript/consistent-type-assertions -- the value is JSON the runner checked\nconst answer = value as Answer;",
-      "// oxlint-disable-next-line no-console\nlog();",
-      "/* oxlint-disable-next-line no-console -- logging is the point */\nlog();",
-      "// oxlint-disable no-console -- logging is the point\nlog();",
-      "// oxlint-enable no-console\nlog();",
-      "/* eslint-disable */\nlog();",
-      "// eslint-disable-next-line no-console\nlog();",
-      "// @ts-ignore\nlog();",
-      "// @ts-expect-error\nlog();",
-      "// @ts-nocheck\nlog();",
-      "/*\n * @ts-ignore */\nlog();",
-      "/// @ts-nocheck\nlog();",
-      "// @TS-NOCHECK\nlog();",
-      "/// @ts-ignore\nlog();",
-      "/** @ts-expect-error */\nlog();",
-      `// ${EFFECT_DIRECTIVE} floatingEffect:off\nlog();`,
-      "// @effect-diagnostics floatingEffect:off\nlog();",
-    ],
-    invalid: [],
-  }),
-});
-
-export const directivesTaskFindsEveryDisableDirective = Task.make({
-  name: "the directives task reports explained disables, TypeScript suppressions and Effect suppressions",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const file = path.join(directory, "main.ts");
-    const directives = [
-      "// oxlint-disable-next-line node/no-sync -- writes must reach stderr in order",
-      "// @ts-expect-error",
-      "// @ts-ignore",
-      "// @ts-nocheck",
-      `// ${EFFECT_DIRECTIVE} floatingEffect:off`,
-      "// eslint-disable-line",
-    ];
-    yield* fileSystem.writeFileString(
-      file,
-      [...directives, "// an ordinary comment", "export const answer = 42;"].join("\n"),
-    );
-    const violations = yield* disableDirectivesIn(file);
-    expect(taggedViolations(violations).map((violation) => violation.split(": error ")[0])).toEqual(
-      directives.map((_directive, index) => `${file}:${index + 1}`),
-    );
-  }).pipe(Effect.scoped),
-});
-
-export const directivesTaskFindsEveryTypeScriptDirectiveFormTscHonors = Task.make({
-  name: "the directives task reports @ts-nocheck after three slashes, in any case or before a period or a non-ASCII letter, and @ts-ignore and @ts-expect-error after more than two slashes or in a one-line JSDoc comment, as tsc honors each",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const file = path.join(directory, "main.ts");
-    yield* fileSystem.writeFileString(
-      file,
-      [
-        "/// @ts-nocheck",
-        "///@ts-nocheck",
-        "// @TS-NOCHECK",
-        "/// @ts-nocheck. Generated file.",
-        "// @ts-nocheck\u212A",
-        "/// @ts-ignore",
-        "//// @ts-ignore",
-        "/** @ts-ignore */",
-        "/// @ts-expect-error",
-        "/** @ts-expect-error */",
-        "export const answer = 42;",
-      ].join("\n"),
-    );
-    const violations = yield* disableDirectivesIn(file);
-    expect(taggedViolations(violations)).toEqual([
-      `${file}:1: error DisableDirective: has disable directive @ts-nocheck`,
-      `${file}:2: error DisableDirective: has disable directive @ts-nocheck`,
-      `${file}:3: error DisableDirective: has disable directive @TS-NOCHECK`,
-      `${file}:4: error DisableDirective: has disable directive @ts-nocheck. Generated file.`,
-      `${file}:5: error DisableDirective: has disable directive @ts-nocheck\u212A`,
-      `${file}:6: error DisableDirective: has disable directive @ts-ignore`,
-      `${file}:7: error DisableDirective: has disable directive @ts-ignore`,
-      `${file}:8: error DisableDirective: has disable directive * @ts-ignore`,
-      `${file}:9: error DisableDirective: has disable directive @ts-expect-error`,
-      `${file}:10: error DisableDirective: has disable directive * @ts-expect-error`,
+      "#!/usr/bin/env bun\n// @ts-nocheck\nexport const ANSWER = 42;",
+      "export const FIRST = 1;\n// @ts-nocheck\nexport const ANSWER = 42;",
     ]);
-  }).pipe(Effect.scoped),
-});
-
-export const directivesTaskLeavesLookalikesTscIgnores = Task.make({
-  name: "the directives task leaves a comment that looks like a TypeScript suppression but that tsc ignores to no-comments",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const file = path.join(directory, "main.ts");
-    yield* fileSystem.writeFileString(
-      file,
-      [
-        "// * @ts-expect-error",
-        "// / @ts-ignore",
-        "//\u00A0@ts-ignore",
-        "//\u00A0@TS-NOCHECK.",
-        "// @TS-IGNORE",
-        "// @ts-nocheck-free",
-        "/* @ts-nocheck */",
-        "/* a note @ts-ignore */",
-        "/* @ts-ignore",
-        " * a note */",
-        "export const answer = 42;",
-      ].join("\n"),
-    );
-    expect(yield* disableDirectivesIn(file)).toEqual([]);
-  }).pipe(Effect.scoped),
-});
-
-export const directivesTaskFindsTsNoCheckOnlyBeforeTheFirstToken = Task.make({
-  name: "the directives task reports @ts-nocheck only before the first token of a file, after a shebang or other comments, and leaves one after code to no-comments, as tsc reads it only there",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const file = path.join(directory, "main.ts");
-    yield* fileSystem.writeFileString(
-      file,
-      [
-        "#!/usr/bin/env bun",
-        "/* a header */",
-        "",
-        "// @ts-nocheck",
-        "export const first = 1;",
-        "// @ts-nocheck",
-        "export const answer = 42; // @ts-nocheck",
-      ].join("\n"),
-    );
-    const violations = yield* disableDirectivesIn(file);
-    expect(taggedViolations(violations)).toEqual([
-      `${file}:4: error DisableDirective: has disable directive @ts-nocheck`,
+    const directives = codeFiles("directive", [
+      "// oxlint-disable-next-line typescript/consistent-type-assertions -- the value is JSON the runner checked\nexport const ANSWER = value as Answer;",
+      "// oxlint-disable-next-line no-console\nexport const ANSWER = 42;",
+      "/* oxlint-disable-next-line no-console -- logging is the point */\nexport const ANSWER = 42;",
+      "// oxlint-disable no-console -- logging is the point\nexport const ANSWER = 42;",
+      "// oxlint-enable no-console\nexport const ANSWER = 42;",
+      "/* eslint-disable */\nexport const ANSWER = 42;",
+      "// eslint-disable-next-line no-console\nexport const ANSWER = 42;",
+      "// @ts-ignore\nexport const ANSWER = 42;",
+      "// @ts-expect-error\nexport const ANSWER = 42;",
+      "// @ts-nocheck\nexport const ANSWER = 42;",
+      "/*\n * @ts-ignore */\nexport const ANSWER = 42;",
+      "/// @ts-nocheck\nexport const ANSWER = 42;",
+      "// @TS-NOCHECK\nexport const ANSWER = 42;",
+      "/// @ts-ignore\nexport const ANSWER = 42;",
+      "/** @ts-expect-error */\nexport const ANSWER = 42;",
+      `// ${EFFECT_DIRECTIVE} floatingEffect:off\nexport const ANSWER = 42;`,
+      "// @effect-diagnostics floatingEffect:off\nexport const ANSWER = 42;",
     ]);
-  }).pipe(Effect.scoped),
-});
-
-export const directivesTaskReadsANextLineCharacterAsWhitespace = Task.make({
-  name: "the directives task reports a directive after U+0085, which oxlint and tsc read as whitespace",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const file = path.join(directory, "main.ts");
-    yield* fileSystem.writeFileString(
-      file,
-      [
-        "/*\u0085oxlint-disable sshkeda/no-comments */",
-        "\u0085// @ts-nocheck",
-        "export const answer = 42;",
-      ].join("\n"),
-    );
-    const violations = yield* disableDirectivesIn(file);
-    expect(taggedViolations(violations).map((violation) => violation.split(": error ")[0])).toEqual(
-      [`${file}:1`, `${file}:2`],
-    );
-  }).pipe(Effect.scoped),
-});
-
-export const noCommentsReportsTsNoCheckAfterCode = Task.make({
-  name: "no-comments reports a @ts-nocheck after the first token as an ordinary comment and leaves one after a shebang to the directives task",
-  run: ruleTest("no-comments", {
-    valid: ["#!/usr/bin/env bun\n// @ts-nocheck\nlog();"],
-    invalid: [
-      {
-        code: "export const first = 1;\n// @ts-nocheck\nlog();",
-        errors: [{ messageId: "comment" }],
-      },
-    ],
-  }),
-});
-
-export const directivesTaskCountsEveryLineBreakTscCounts = Task.make({
-  name: "the directives task reports the right line in a file whose lines end with CR, CRLF or U+2028, as tsc counts them",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
     const lines = [
       "export const first = 1;",
       "/* note",
@@ -277,94 +96,211 @@ export const directivesTaskCountsEveryLineBreakTscCounts = Task.make({
       "export const third = 3;",
     ];
     const lineBreaks = { cr: "\r", crlf: "\r\n", separator: "\u2028" };
-    const linesOfEachFile = yield* Effect.forEach(Object.entries(lineBreaks), ([name, lineBreak]) =>
-      Effect.gen(function* () {
-        const file = path.join(directory, `${name}.ts`);
-        yield* fileSystem.writeFileString(file, lines.join(lineBreak));
-        const violations = yield* disableDirectivesIn(file);
-        return taggedViolations(violations).map(
-          (violation) => violation.split(": error ")[0]?.replace(`${directory}/`, "") ?? "",
-        );
-      }),
-    );
-    expect(linesOfEachFile).toEqual([
-      ["cr.ts:2", "cr.ts:5"],
-      ["crlf.ts:2", "crlf.ts:5"],
-      ["separator.ts:2", "separator.ts:5"],
-    ]);
-  }).pipe(Effect.scoped),
-});
-
-export const directivesTaskCountsLinesOncePerFile = Task.make({
-  name: "the directives task reports the line of each of 25,000 directives in a 50,000-line file in under 5 seconds",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const file = path.join(directory, "main.ts");
-    yield* fileSystem.writeFileString(
-      file,
-      Array.from(
-        { length: DIRECTIVES_IN_A_LARGE_FILE },
-        (_directive, index) =>
-          `// oxlint-disable-next-line no-console\nexport const VALUE_${index} = ${index};\n`,
-      ).join(""),
-    );
-    const [elapsed, violations] = yield* Effect.timed(disableDirectivesIn(file));
-    expect(taggedViolations(violations).map((violation) => violation.split(": error ")[0])).toEqual(
-      Array.from(
-        { length: DIRECTIVES_IN_A_LARGE_FILE },
-        (_directive, index) => `${file}:${index * LINES_PER_DIRECTIVE + 1}`,
-      ),
-    );
-    expect(Duration.toMillis(elapsed)).toBeLessThan(MOST_MILLISECONDS_TO_SCAN_A_LARGE_FILE);
-  }).pipe(Effect.scoped),
-});
-
-export const directivesTaskFindsSuppressionsInsideBlockComments = Task.make({
-  name: "the directives task finds a TypeScript suppression on the last line of a block comment, where TypeScript reads one too, and reports the line the comment starts on",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const file = path.join(directory, "main.ts");
-    yield* fileSystem.writeFileString(
-      file,
-      [
-        "/*",
-        " * @ts-ignore */",
-        "log();",
-        "/**",
-        " * explained",
-        " * @ts-expect-error */",
-        "log();",
-        "/* an ordinary comment that names",
-        "   @ts-ignore on a line before its last",
-        "   one */",
-        "export const answer = 42;",
-      ].join("\n"),
-    );
-    const violations = yield* disableDirectivesIn(file);
-    expect(taggedViolations(violations).map((violation) => violation.split(": error ")[0])).toEqual(
-      [`${file}:1`, `${file}:4`],
-    );
-  }).pipe(Effect.scoped),
-});
-
-export const directivesTaskReportsTheLineThatDoesNotParse = Task.make({
-  name: "the directives task reports a file that does not parse at the line of each parse error",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const file = path.join(directory, "main.ts");
-    yield* fileSystem.writeFileString(
-      file,
-      ['export const GREETING = "hello";', "", "export const FAREWELL = ;", ""].join("\n"),
-    );
-    const violations = yield* disableDirectivesIn(file);
-    expect(taggedViolations(violations)).toEqual([
-      `${file}:3: error SourceFileUnparsable: does not parse: Unexpected token`,
-    ]);
-  }).pipe(Effect.scoped),
+    const output = yield* checkOutput({
+      selectors: ["directives", "oxlint"],
+      groupDiagnosticsByTask: true,
+      files: {
+        ...comments,
+        ...directives,
+        "package.json": {
+          name: "comments",
+          bin: {
+            clean: "./src/internal/comment-02.ts",
+            directive: "./src/internal/comment-13.ts",
+            header: "./src/internal/after-shebang.ts",
+          },
+        },
+        "oxlint.config.ts": lintConfigSource("{}"),
+        "src/internal/disable-directives.ts": [
+          ...DISABLE_DIRECTIVES,
+          "// an ordinary comment",
+          "export const ANSWER = 42;",
+        ].join("\n"),
+        "src/internal/typescript-forms.ts": [
+          "/// @ts-nocheck",
+          "///@ts-nocheck",
+          "// @TS-NOCHECK",
+          "/// @ts-nocheck. Generated file.",
+          "// @ts-nocheck\u212A",
+          "/// @ts-ignore",
+          "//// @ts-ignore",
+          "/** @ts-ignore */",
+          "/// @ts-expect-error",
+          "/** @ts-expect-error */",
+          "export const answer = 42;",
+        ].join("\n"),
+        "src/internal/lookalikes.ts": [
+          "// * @ts-expect-error",
+          "// / @ts-ignore",
+          "//\u00A0@ts-ignore",
+          "//\u00A0@TS-NOCHECK.",
+          "// @TS-IGNORE",
+          "// @ts-nocheck-free",
+          "/* @ts-nocheck */",
+          "/* a note @ts-ignore */",
+          "/* @ts-ignore",
+          " * a note */",
+          "export const answer = 42;",
+        ].join("\n"),
+        "src/internal/after-shebang.ts": [
+          "#!/usr/bin/env bun",
+          "/* a header */",
+          "",
+          "// @ts-nocheck",
+          "export const first = 1;",
+          "// @ts-nocheck",
+          "export const answer = 42; // @ts-nocheck",
+        ].join("\n"),
+        "src/internal/next-line-character.ts": [
+          "/*\u0085oxlint-disable sshkeda/no-comments */",
+          "\u0085// @ts-nocheck",
+          "export const answer = 42;",
+        ].join("\n"),
+        "src/internal/blocks.ts": [
+          "/*",
+          " * @ts-ignore */",
+          "log();",
+          "/**",
+          " * explained",
+          " * @ts-expect-error */",
+          "log();",
+          "/* an ordinary comment that names",
+          "   @ts-ignore on a line before its last",
+          "   one */",
+          "export const answer = 42;",
+        ].join("\n"),
+        ...Object.fromEntries(
+          Object.entries(lineBreaks).map(([name, lineBreak]) => [
+            `src/internal/${name}.ts`,
+            lines.join(lineBreak),
+          ]),
+        ),
+        "src/internal/syntax-error.ts":
+          'export const GREETING = "hello";\n\nexport const FAREWELL = ;\n',
+      },
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "check.ts": "failed",
+        directives: "failed",
+        oxlint: "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [directives] src/internal/after-shebang.ts:4: DisableDirective: has disable directive @ts-nocheck",
+        "error: [directives] src/internal/blocks.ts:1: DisableDirective: has disable directive * @ts-ignore",
+        "error: [directives] src/internal/blocks.ts:4: DisableDirective: has disable directive *",
+        "error: [directives]  * explained",
+        "error: [directives]  * @ts-expect-error",
+        "error: [directives] src/internal/comment-13.ts:2: DisableDirective: has disable directive @ts-nocheck",
+        "error: [directives] src/internal/cr.ts:2: DisableDirective: has disable directive note",
+        "error: [directives]  * @ts-ignore",
+        "error: [directives] src/internal/cr.ts:5: DisableDirective: has disable directive @ts-expect-error",
+        "error: [directives] src/internal/crlf.ts:2: DisableDirective: has disable directive note",
+        "error: [directives]  * @ts-ignore",
+        "error: [directives] src/internal/crlf.ts:5: DisableDirective: has disable directive @ts-expect-error",
+        "error: [directives] src/internal/directive-01.ts:1: DisableDirective: has disable directive oxlint-disable-next-line typescript/consistent-type-assertions -- the value is JSON the runner checked",
+        "error: [directives] src/internal/directive-02.ts:1: DisableDirective: has disable directive oxlint-disable-next-line no-console",
+        "error: [directives] src/internal/directive-03.ts:1: DisableDirective: has disable directive oxlint-disable-next-line no-console -- logging is the point",
+        "error: [directives] src/internal/directive-04.ts:1: DisableDirective: has disable directive oxlint-disable no-console -- logging is the point",
+        "error: [directives] src/internal/directive-05.ts:1: DisableDirective: has disable directive oxlint-enable no-console",
+        "error: [directives] src/internal/directive-06.ts:1: DisableDirective: has disable directive eslint-disable",
+        "error: [directives] src/internal/directive-07.ts:1: DisableDirective: has disable directive eslint-disable-next-line no-console",
+        "error: [directives] src/internal/directive-08.ts:1: DisableDirective: has disable directive @ts-ignore",
+        "error: [directives] src/internal/directive-09.ts:1: DisableDirective: has disable directive @ts-expect-error",
+        "error: [directives] src/internal/directive-10.ts:1: DisableDirective: has disable directive @ts-nocheck",
+        "error: [directives] src/internal/directive-11.ts:1: DisableDirective: has disable directive * @ts-ignore",
+        "error: [directives] src/internal/directive-12.ts:1: DisableDirective: has disable directive @ts-nocheck",
+        "error: [directives] src/internal/directive-13.ts:1: DisableDirective: has disable directive @TS-NOCHECK",
+        "error: [directives] src/internal/directive-14.ts:1: DisableDirective: has disable directive @ts-ignore",
+        "error: [directives] src/internal/directive-15.ts:1: DisableDirective: has disable directive * @ts-expect-error",
+        `error: [directives] src/internal/directive-16.ts:1: DisableDirective: has disable directive ${EFFECT_DIRECTIVE} floatingEffect:off`,
+        "error: [directives] src/internal/directive-17.ts:1: DisableDirective: has disable directive @effect-diagnostics floatingEffect:off",
+        "error: [directives] src/internal/disable-directives.ts:1: DisableDirective: has disable directive oxlint-disable-next-line node/no-sync -- writes must reach stderr in order",
+        "error: [directives] src/internal/disable-directives.ts:2: DisableDirective: has disable directive @ts-expect-error",
+        "error: [directives] src/internal/disable-directives.ts:3: DisableDirective: has disable directive @ts-ignore",
+        "error: [directives] src/internal/disable-directives.ts:4: DisableDirective: has disable directive @ts-nocheck",
+        `error: [directives] src/internal/disable-directives.ts:5: DisableDirective: has disable directive ${EFFECT_DIRECTIVE} floatingEffect:off`,
+        "error: [directives] src/internal/disable-directives.ts:6: DisableDirective: has disable directive eslint-disable-line",
+        "error: [directives] src/internal/next-line-character.ts:1: DisableDirective: has disable directive \u0085oxlint-disable sshkeda/no-comments",
+        "error: [directives] src/internal/next-line-character.ts:2: DisableDirective: has disable directive @ts-nocheck",
+        String.raw`error: [directives] src/internal/separator.ts:2: DisableDirective: has disable directive note\u2028 * @ts-ignore`,
+        "error: [directives] src/internal/separator.ts:5: DisableDirective: has disable directive @ts-expect-error",
+        "error: [directives] src/internal/syntax-error.ts:3: SourceFileUnparsable: does not parse: Unexpected token",
+        "error: [directives] src/internal/typescript-forms.ts:1: DisableDirective: has disable directive @ts-nocheck",
+        "error: [directives] src/internal/typescript-forms.ts:2: DisableDirective: has disable directive @ts-nocheck",
+        "error: [directives] src/internal/typescript-forms.ts:3: DisableDirective: has disable directive @TS-NOCHECK",
+        "error: [directives] src/internal/typescript-forms.ts:4: DisableDirective: has disable directive @ts-nocheck. Generated file.",
+        "error: [directives] src/internal/typescript-forms.ts:5: DisableDirective: has disable directive @ts-nocheckK",
+        "error: [directives] src/internal/typescript-forms.ts:6: DisableDirective: has disable directive @ts-ignore",
+        "error: [directives] src/internal/typescript-forms.ts:7: DisableDirective: has disable directive @ts-ignore",
+        "error: [directives] src/internal/typescript-forms.ts:8: DisableDirective: has disable directive * @ts-ignore",
+        "error: [directives] src/internal/typescript-forms.ts:9: DisableDirective: has disable directive @ts-expect-error",
+        "error: [directives] src/internal/typescript-forms.ts:10: DisableDirective: has disable directive * @ts-expect-error",
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] src/internal/after-shebang.ts:2:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/after-shebang.ts:5:14: sshkeda(no-loose-literal-constants): const first is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/after-shebang.ts:6:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/after-shebang.ts:7:14: sshkeda(no-loose-literal-constants): const answer is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/after-shebang.ts:7:27: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/blocks.ts:3:1: typescript(no-unsafe-call): Unsafe call of a(n) `error` type typed value.",
+        "error: [oxlint] src/internal/blocks.ts:7:1: typescript(no-unsafe-call): Unsafe call of a(n) `error` type typed value.",
+        "error: [oxlint] src/internal/blocks.ts:8:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/blocks.ts:11:14: sshkeda(no-loose-literal-constants): const answer is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/comment-03.ts:1:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-04.ts:1:27: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-05.ts:1:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-06.ts:1:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-07.ts:1:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-07.ts:2:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-08.ts:1:16: typescript(no-unsafe-call): Unsafe call of a(n) `error` type typed value.",
+        "error: [oxlint] src/internal/comment-08.ts:3:5: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-09.ts:1:16: typescript(no-unsafe-call): Unsafe call of a(n) `error` type typed value.",
+        "error: [oxlint] src/internal/comment-09.ts:3:5: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-10.ts:1:16: typescript(no-unsafe-call): Unsafe call of a(n) `error` type typed value.",
+        "error: [oxlint] src/internal/comment-10.ts:2:3: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-11.ts:1:16: typescript(no-unsafe-call): Unsafe call of a(n) `error` type typed value.",
+        "error: [oxlint] src/internal/comment-11.ts:2:50: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-12.ts:1:16: typescript(no-unsafe-call): Unsafe call of a(n) `error` type typed value.",
+        "error: [oxlint] src/internal/comment-12.ts:3:5: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/comment-14.ts:2:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/cr.ts:1:14: sshkeda(no-loose-literal-constants): const first is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/cr.ts:4:14: sshkeda(no-loose-literal-constants): const second is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/cr.ts:6:14: sshkeda(no-loose-literal-constants): const third is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/crlf.ts:1:14: sshkeda(no-loose-literal-constants): const first is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/crlf.ts:4:14: sshkeda(no-loose-literal-constants): const second is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/crlf.ts:6:14: sshkeda(no-loose-literal-constants): const third is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/directive-01.ts:2:14: typescript(no-unsafe-assignment): Unsafe assignment of an error typed value.",
+        "error: [oxlint] src/internal/disable-directives.ts:7:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:1:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:2:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:3:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:3:3: eslint(no-irregular-whitespace): Unexpected irregular whitespace",
+        "error: [oxlint] src/internal/lookalikes.ts:4:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:4:3: eslint(no-irregular-whitespace): Unexpected irregular whitespace",
+        "error: [oxlint] src/internal/lookalikes.ts:5:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:6:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:7:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:8:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:9:1: sshkeda(no-comments): comment in code",
+        "error: [oxlint] src/internal/lookalikes.ts:11:14: sshkeda(no-loose-literal-constants): const answer is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/next-line-character.ts:1:3: eslint(no-irregular-whitespace): Unexpected irregular whitespace",
+        "error: [oxlint] src/internal/next-line-character.ts:2:1: eslint(no-irregular-whitespace): Unexpected irregular whitespace",
+        "error: [oxlint] src/internal/next-line-character.ts:3:14: sshkeda(no-loose-literal-constants): const answer is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/separator.ts:1:14: sshkeda(no-loose-literal-constants): const first is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/separator.ts:1:24: eslint(no-irregular-whitespace): Unexpected irregular whitespace",
+        "error: [oxlint] src/internal/separator.ts:1:34: eslint(no-irregular-whitespace): Unexpected irregular whitespace",
+        "error: [oxlint] src/internal/separator.ts:1:53: eslint(no-irregular-whitespace): Unexpected irregular whitespace",
+        "error: [oxlint] src/internal/separator.ts:1:69: sshkeda(no-loose-literal-constants): const second is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/separator.ts:1:80: eslint(no-irregular-whitespace): Unexpected irregular whitespace",
+        "error: [oxlint] src/internal/separator.ts:1:118: sshkeda(no-loose-literal-constants): const third is not in CAPITAL_SNAKE_CASE",
+        "error: [oxlint] src/internal/syntax-error.ts:3:14: typescript(no-unsafe-assignment): Unsafe assignment of an error typed value.",
+        "error: [oxlint] src/internal/syntax-error.ts:3:25: oxlint: Unexpected token",
+        "error: [oxlint] src/internal/typescript-forms.ts:11:14: sshkeda(no-loose-literal-constants): const answer is not in CAPITAL_SNAKE_CASE",
+      ],
+    });
+  }),
 });

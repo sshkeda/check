@@ -1,24 +1,19 @@
-import { Effect, FileSystem, Path, Predicate, Result } from "effect";
+import { Effect, FileSystem, Path, Result } from "effect";
 
-import { FORMAT_CONFIG_FILE } from "../../../../../shared/config-file-names.ts";
-import { fileNameOf } from "../../../../../shared/match-file-names-and-path-prefixes.ts";
-import { PACKAGE_MANIFEST_FILE } from "../../../shared/find-named-package-manifests.ts";
 import {
-  CompetingFormatterConfig,
-  FormatInputsRefused,
-  PackagePrettierField,
-} from "../../../shared/project-config-and-tool-errors.ts";
+  PACKAGE_MANIFEST_FILE,
+  FORMAT_CONFIG_FILE,
+} from "../../../../../shared/config-file-names.ts";
+import { fileNameOf } from "../../../../../shared/match-file-names-and-path-prefixes.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import { packageManifestObject } from "../../../shared/read-package-manifest-object.ts";
 
-const PRETTIER_IGNORE_FILE = ".prettierignore";
-
-const COMPETING_FORMATTER_CONFIG_NAMES = [
-  ".oxfmtrc*",
-  "oxfmt.config.*",
-  ".prettierrc*",
-  "prettier.config.*",
-  PRETTIER_IGNORE_FILE,
-];
+const {
+  competingConfigNames: COMPETING_FORMATTER_CONFIG_NAMES,
+  prettierIgnoreFile: PRETTIER_IGNORE_FILE,
+  CompetingFormatterConfig,
+  FormatInputsRefused,
+} = RULE_REGISTRY.formatInputs;
 
 const COMPETING_FORMATTER_CONFIG_GLOBS = COMPETING_FORMATTER_CONFIG_NAMES.map(
   (nameGlob) => new Bun.Glob(nameGlob),
@@ -28,7 +23,7 @@ const isCompetingFormatterConfig = (file: string) =>
   file !== FORMAT_CONFIG_FILE &&
   COMPETING_FORMATTER_CONFIG_GLOBS.some((nameGlob) => nameGlob.match(fileNameOf(file)));
 
-const prettierFieldViolationsIn = (directory: string, manifests: readonly string[]) =>
+const manifestViolationsIn = (directory: string, manifests: readonly string[]) =>
   Effect.forEach(manifests, (manifest) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -37,12 +32,7 @@ const prettierFieldViolationsIn = (directory: string, manifests: readonly string
         manifest,
         yield* fileSystem.readFileString(path.join(directory, manifest)),
       );
-      if (Result.isFailure(parsed)) {
-        return [parsed.failure];
-      }
-      return Predicate.hasProperty(parsed.success, "prettier")
-        ? [new PackagePrettierField({ location: manifest })]
-        : [];
+      return Result.isFailure(parsed) ? [parsed.failure] : [];
     }),
   ).pipe(Effect.map((violations) => violations.flat()));
 
@@ -63,7 +53,7 @@ export const checkedFormatInputsIn = (directory: string, packageFiles: readonly 
       ...[...competingConfigs]
         .toSorted()
         .map((location) => new CompetingFormatterConfig({ location })),
-      ...(yield* prettierFieldViolationsIn(
+      ...(yield* manifestViolationsIn(
         directory,
         packageFiles.filter((file) => fileNameOf(file) === PACKAGE_MANIFEST_FILE),
       )),

@@ -1,733 +1,131 @@
-import { Task } from "@sshkeda/task";
-import { Effect, FileSystem, Option, Path, Predicate, References, Result, Schema } from "effect";
-import { parseSync } from "oxc-parser";
-import type { ParseResult, Statement } from "oxc-parser";
+import { Effect, Option, Path, Predicate, Ref, Result } from "effect";
 
-import { TASK_PACKAGE } from "../../../../../shared/bans-each-permission-lifts.ts";
-import { retiredWordIn } from "../../../../../shared/find-retired-words.ts";
+import { fileNameOf, isWithin } from "../../../../../shared/match-file-names-and-path-prefixes.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { ProjectModel } from "../../../shared/build-the-project-model.ts";
+import { inEachPackage } from "../../../shared/check-each-nested-package.ts";
 import {
-  isEntryFileName,
-  fileNameOf,
-  isWithin,
-  LAYOUT_DIRECTORY_NAMES,
-  LIBRARY_DIRECTORY_NAME,
-} from "../../../../../shared/match-file-names-and-path-prefixes.ts";
-import {
-  cannotImportPermission,
-  RedundantGrant,
-} from "../../../../../shared/permission-grant-errors.ts";
-import {
-  generatedPathsOf,
-  DIRECTORY,
-  FILE_TYPE,
-  isMarkdown,
-  normalizedPath,
-  PATCH,
-} from "../../../../../shared/record-and-grant-permissions-by-path.ts";
-import type { PERMISSION_NAMES } from "../../../../../shared/record-and-grant-permissions-by-path.ts";
-import {
-  SCRIPTS_DIRECTORY,
-  SOURCE_DIRECTORY,
-  TEST_DIRECTORY,
-} from "../../../../../shared/test-home-directories.ts";
-import {
-  MODULE_ROOT_DIRECTORIES,
-  enclosingDirectoriesOf,
-  isRootSupportFile,
-  repeatsSourceNeverImportsScripts,
-  moduleDirectoriesAmong,
-  isTopLevelScript,
-  isScript,
-  isDeclarationFile,
-  isUnderTestDirectory,
+  enclosingDirectoriesAmong,
   isPackageManifest,
-  directoryOf,
-  directoriesNestedInLayoutDirectoriesOf,
+  isScript,
 } from "../../../shared/classify-files-by-role.ts";
-import { lineNumbersIn } from "../../../shared/count-the-line-of-an-offset.ts";
-import { listedBinaryFilesOf } from "../../../shared/find-installed-package-binaries.ts";
-import { PACKAGE_MANIFEST_FILE } from "../../../shared/find-named-package-manifests.ts";
-import { isInsideAnyDirectory, listedPackageFiles } from "../../../shared/list-package-files.ts";
-import { loadedLintConfigIn } from "../../../shared/load-the-lint-config.ts";
+import { lintConfigFile } from "../../../shared/declare-lint-config-task.ts";
+import { isInsideAnyDirectory } from "../../../shared/list-package-files.ts";
+import { quietViolations } from "../../../shared/print-failures-and-keep-detail-in-the-trace.ts";
+import { manifestViolations, repositoryOf } from "./find-manifest-layout-violations.ts";
 import {
-  bunPatchFileNameOf,
-  isGrantedPatchFile,
-  listedPatchesOf,
-  patchedDependenciesOf,
-  rootManifestIn,
-} from "../../../shared/match-granted-patch-files.ts";
-import { CHECK_PACKAGE } from "../../../shared/project-config-and-tool-errors.ts";
-import {
-  JSON_OBJECT,
-  packageManifestObject,
-} from "../../../shared/read-package-manifest-object.ts";
-import { toolFileOf, toolFileIsPlaced } from "../../../shared/tool-file-locations.ts";
-import {
-  BunTestFileName,
-  CannotImportTargetMissing,
-  CheckOrTaskPatched,
-  DOCS_DIRECTORY,
-  FileLayoutViolations,
-  DirectoryGrantedPermissions,
-  DirectoryGrantOnFile,
-  DependencyOutsideRepository,
-  DirectoryHoldsOnlyADirectory,
-  RepositoryRootNotFound,
-  DuplicateFileName,
-  GrantedPathMissing,
-  LibraryDirectory,
-  DirectoryInInternalOrShared,
-  IndexInInternalOrShared,
-  SourceOutsideInternalOrShared,
-  MisplacedAtPackageRoot,
-  RetiredWordInPath,
-  NotKebabCase,
-  PackageScriptsField,
-  PatchedDependenciesMalformed,
-  PatchNotGranted,
-  MisplacedToolFile,
-  TopLevelNonScript,
-  TopLevelScriptHoldsOtherStatement,
-  TopLevelScriptWithoutDefaultExport,
-  UngrantedDocument,
-  UngrantedDirectory,
-  UnlistedPatchGranted,
-} from "./file-layout-errors.ts";
-import {
-  exportPathMismatches,
-  packageEntriesNotTypeScript,
-  packageExportPatterns,
-} from "./find-export-path-mismatches.ts";
-import {
-  directoriesOutsideModuleLayoutAmong,
-  isLibraryDirectoryOfAModule,
-  isModuleDirectory,
-  moduleLayoutViolations,
-  modulesWithLayoutDirectoryNamesAmong,
-  moduleWithLayoutDirectoryNameViolations,
+  directoriesHoldingOnlyADirectory,
+  directoriesOfPackage,
+  directoryNameViolations,
+  directoryShapeViolations,
+  duplicateFileNameViolations,
 } from "./find-module-layout-violations.ts";
-
-const KEBAB_CASE_PART = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
-const BUN_TEST_FILE_EXTENSION = /\.(?:test|spec)(?<extension>\.[^.]+)$/u;
-const DIRECTORY_AND_FILE = 2;
+import {
+  packageRootViolations,
+  pathViolations,
+  sourceViolations,
+} from "./find-path-and-script-violations.ts";
 
 const GRANTS_OF_A_REFUSED_CONFIG_ARE_REPORTED_BY_THE_LINT_CONFIG_TASK = Effect.succeedNone;
 
-const isKebabCaseSegment = (segment: string) =>
-  toolFileOf(segment) !== undefined ||
-  segment
-    .replace(/^\./u, "")
-    .split(".")
-    .every((part) => KEBAB_CASE_PART.test(part));
-
-const isNamedLikeABunTest = (fileName: string) => {
-  const extension = BUN_TEST_FILE_EXTENSION.exec(fileName.toLowerCase())?.groups?.["extension"];
-  return extension !== undefined && isScript(extension);
-};
-
-export const pathViolations = (path: string, isNamedByBunPatch = false) => {
-  const violations: (BunTestFileName | MisplacedToolFile | NotKebabCase | TopLevelNonScript)[] = [];
-  const segments = path.split("/");
-  const fileName = fileNameOf(path);
-  const tool = toolFileOf(path);
-  const misnamed = segments.find(
-    (segment, index) =>
-      !isKebabCaseSegment(segment) && !(isNamedByBunPatch && index === segments.length - 1),
-  );
-  if (misnamed !== undefined) {
-    violations.push(new NotKebabCase({ location: path, segment: misnamed }));
-  }
-  const isMisplacedTool = tool?.directories !== undefined && !toolFileIsPlaced(path);
-  if (isMisplacedTool) {
-    violations.push(new MisplacedToolFile({ location: path, directories: tool.directories }));
-  }
-  if (isNamedLikeABunTest(fileName)) {
-    violations.push(new BunTestFileName({ location: path }));
-  }
-  const isPlacedNonDocumentTool = tool !== undefined && toolFileIsPlaced(path) && !isMarkdown(path);
-  const isNonScriptDirectlyInScriptsDirectory =
-    segments.length === DIRECTORY_AND_FILE &&
-    segments[0] === SCRIPTS_DIRECTORY &&
-    !isScript(fileName.toLowerCase()) &&
-    !isMisplacedTool &&
-    !isPlacedNonDocumentTool;
-  if (isNonScriptDirectlyInScriptsDirectory) {
-    violations.push(new TopLevelNonScript({ location: path }));
-  }
-  return violations;
-};
-
-const isDefaultExport = (statement: Statement) =>
-  statement.type === "ExportDefaultDeclaration" &&
-  statement.declaration.type !== "TSInterfaceDeclaration";
-
-const statementsOtherThanImports = (parsed: ParseResult) =>
-  parsed.program.body.filter((statement) => statement.type !== "ImportDeclaration");
-
-const defaultExportScriptViolations = (path: string, text: string, parsed: ParseResult) => {
-  const lineAt = lineNumbersIn(text);
-  return statementsOtherThanImports(parsed)
-    .filter((statement) => !isDefaultExport(statement))
-    .map(
-      (statement) =>
-        new TopLevelScriptHoldsOtherStatement({
-          location: `${path}:${lineAt(statement.start)}`,
-        }),
-    );
-};
-
-export const sourceViolations = (path: string, text: string, isListedUnderBin = false) => {
-  const violations: (
-    | MisplacedAtPackageRoot
-    | SourceOutsideInternalOrShared
-    | TopLevelScriptHoldsOtherStatement
-    | TopLevelScriptWithoutDefaultExport
-  )[] = [];
-  const isMisplacedTool = toolFileOf(path) !== undefined && !toolFileIsPlaced(path);
-  if (isMisplacedTool) {
-    return violations;
-  }
-
-  const isSourceOutsideModuleImplementation =
-    MODULE_ROOT_DIRECTORIES.has(path.split("/")[0] ?? "") &&
-    !isTopLevelScript(path) &&
-    !isLibraryDirectoryOfAModule(directoryOf(path)) &&
-    !isEntryFileName(fileNameOf(path)) &&
-    !isDeclarationFile(path) &&
-    !enclosingDirectoriesOf(path).some((directory) =>
-      LAYOUT_DIRECTORY_NAMES.has(fileNameOf(directory)),
-    );
-  if (isSourceOutsideModuleImplementation) {
-    violations.push(new SourceOutsideInternalOrShared({ location: path }));
-  }
-
-  const isRootCodeFile = !path.includes("/") && !isRootSupportFile(path);
-  if (isRootCodeFile) {
-    violations.push(new MisplacedAtPackageRoot({ location: path, place: "root-code-file" }));
-  }
-  const isTaskScript = isTopLevelScript(path) && !isListedUnderBin;
-  if (!isTaskScript) {
-    return violations;
-  }
-  const parsed = parseSync(path, text);
-  const hasDefaultExport = parsed.program.body.some((statement) => isDefaultExport(statement));
-  violations.push(
-    ...(hasDefaultExport
-      ? defaultExportScriptViolations(path, text, parsed)
-      : [new TopLevelScriptWithoutDefaultExport({ location: path })]),
-  );
-  return violations;
-};
-
-const directoryNameWords = (directoryName: string) =>
-  directoryName.replace(/^\./u, "").split(/[-_.]/u);
-
-const nameViolationsOf = (path: string, words: readonly string[]) => {
-  const retired = retiredWordIn(words);
-  return retired === undefined ? [] : [new RetiredWordInPath({ location: path, ...retired })];
-};
-
-const distinctDirectoriesOf = (paths: readonly string[]) => [
-  ...new Set(paths.flatMap((path) => enclosingDirectoriesOf(path))),
-];
-
-const outermostDirectoriesOf = (directories: readonly string[]) =>
-  directories.filter((directory) => !isInsideAnyDirectory(directory, directories));
-
-const shapeViolationsOf = (paths: readonly string[]) => {
-  const directories = distinctDirectoriesOf(paths);
-  const directoriesOutsideModuleLayout = directoriesOutsideModuleLayoutAmong(paths);
-  return [
-    ...moduleLayoutViolations(paths),
-    ...directories
-      .filter((directory) => {
-        const isLibraryDirectoryOutsideAModule =
-          directory.endsWith(`/${LIBRARY_DIRECTORY_NAME}`) &&
-          !isModuleDirectory(directoryOf(directory));
-        return (
-          isLibraryDirectoryOutsideAModule &&
-          !isInsideAnyDirectory(directory, directoriesOutsideModuleLayout)
-        );
-      })
-      .map((directory) => new LibraryDirectory({ location: directory })),
-    ...[
-      ...new Set(
-        paths
-          .filter((path) => isScript(path) && !isUnderTestDirectory(path))
-          .flatMap((path) => directoriesNestedInLayoutDirectoriesOf(path)),
-      ),
-    ].map(
-      (directory) =>
-        new DirectoryInInternalOrShared({ location: directoryOf(directory), directory }),
-    ),
-    ...paths
-      .filter(
-        (path) =>
-          isEntryFileName(fileNameOf(path)) &&
-          LAYOUT_DIRECTORY_NAMES.has(fileNameOf(directoryOf(path))),
-      )
-      .map((path) => new IndexInInternalOrShared({ location: path })),
-  ];
-};
-
-export const directoryShapeViolations = (paths: readonly string[]) => {
-  const modulesWithLayoutDirectoryNames = modulesWithLayoutDirectoryNamesAmong(paths);
-  return [
-    ...moduleWithLayoutDirectoryNameViolations(paths),
-    ...shapeViolationsOf(paths).filter(
-      ({ location }) =>
-        !modulesWithLayoutDirectoryNames.some((module) => isWithin(location, module)),
-    ),
-  ];
-};
-
-const PACKAGE_ROOT_SCOPE = "";
-const PACKAGE_ROOT_DIRECTORIES: ReadonlySet<string> = new Set([
-  SOURCE_DIRECTORY,
-  SCRIPTS_DIRECTORY,
-  TEST_DIRECTORY,
-  DOCS_DIRECTORY,
-]);
-
-const isRootDirectoryOutsideTheLayout = (directory: string) =>
-  !directory.includes("/") && !PACKAGE_ROOT_DIRECTORIES.has(directory);
-
-const directoriesExemptFromShapeRules = (
-  directories: Iterable<string>,
-  grants: Effect.Success<ReturnType<typeof loadedLintConfigIn>>,
-) =>
-  [...directories].filter(
-    (directory) =>
-      isRootDirectoryOutsideTheLayout(directory) &&
-      grants.some((grant) => grant.path === directory && grant.allow.includes(DIRECTORY)),
-  );
-
-export const directoriesHoldingOnlyADirectory = (
-  paths: readonly string[],
-  nestedPackageDirectories: readonly string[],
-) => {
-  const outermostPackageDirectories = outermostDirectoriesOf(nestedPackageDirectories);
-  const directories = new Set([
-    ...distinctDirectoriesOf([...paths, ...outermostPackageDirectories]),
-    ...outermostPackageDirectories,
-  ]);
-  const entriesByDirectory = Map.groupBy([...paths, ...directories], directoryOf);
-  return [...directories].flatMap((directory) => {
-    const [only, ...others] = entriesByDirectory.get(directory) ?? [];
-    const holdsOnlyADirectory =
-      only !== undefined &&
-      others.length === 0 &&
-      directories.has(only) &&
-      !isLibraryDirectoryOfAModule(directory);
-    return holdsOnlyADirectory
-      ? [new DirectoryHoldsOnlyADirectory({ location: directory, child: fileNameOf(only) })]
-      : [];
-  });
-};
-
-const SCRIPT_EXTENSION = /\.[cm]?[jt]sx?$/u;
-
-const moduleNameOf = (path: string) => fileNameOf(path).replace(SCRIPT_EXTENSION, "");
-
-export const duplicateFileNameViolations = (paths: readonly string[]) => {
-  const moduleDirectories = moduleDirectoriesAmong(paths);
-  const nameScopeOf = (path: string) =>
-    enclosingDirectoriesOf(path)
-      .toReversed()
-      .find(
-        (directory) =>
-          moduleDirectories.has(directory) ||
-          directory === TEST_DIRECTORY ||
-          directory === SCRIPTS_DIRECTORY,
-      ) ?? PACKAGE_ROOT_SCOPE;
-  const sources = paths.filter((path) => isScript(path) && !isEntryFileName(fileNameOf(path)));
-  const sourcesByScopedName = Map.groupBy(
-    sources,
-    (path) => `${nameScopeOf(path)}/${moduleNameOf(path)}`,
-  );
-  return [...sourcesByScopedName.values()].flatMap((sameNamed) =>
-    sameNamed.length === 1
-      ? []
-      : sameNamed.map(
-          (path) =>
-            new DuplicateFileName({
-              location: path,
-              otherPaths: sameNamed.filter((other) => other !== path),
-              scope: nameScopeOf(path),
-            }),
-        ),
-  );
-};
-
-export const packageRootViolations = (paths: readonly string[]) =>
-  paths
-    .filter((path) => {
-      const isMisplacedTool = toolFileOf(path) !== undefined && !toolFileIsPlaced(path);
-      return isWithin(path, DOCS_DIRECTORY) && !isMarkdown(path) && !isMisplacedTool;
-    })
-    .map((path) => new MisplacedAtPackageRoot({ location: path, place: "docs-non-markdown" }));
-
-export const directoryNameViolations = (paths: readonly string[]) =>
-  distinctDirectoriesOf(paths).flatMap((directory) =>
-    nameViolationsOf(directory, directoryNameWords(fileNameOf(directory))),
-  );
-
-const DEPENDENCY_FIELDS = [
-  "dependencies",
-  "devDependencies",
-  "peerDependencies",
-  "optionalDependencies",
-  "overrides",
-] as const;
-const LOCAL_PATH_PROTOCOL = /^(?:file|link):/u;
-const BARE_LOCAL_PATH = /^(?:\.{1,2}(?:\/|$)|\/)/u;
-const isJsonObject = Schema.is(JSON_OBJECT);
-
-const localPathOf = (specifier: string) => {
-  if (LOCAL_PATH_PROTOCOL.test(specifier)) {
-    return specifier.replace(LOCAL_PATH_PROTOCOL, "");
-  }
-  return BARE_LOCAL_PATH.test(specifier) ? specifier : undefined;
-};
-
-const specifiersIn = (
-  field: string,
-  value: Schema.Json | undefined,
-): { field: string; specifier: string }[] => {
-  if (typeof value === "string") {
-    return [{ field, specifier: value }];
-  }
-  if (!isJsonObject(value)) {
-    return [];
-  }
-  return Object.entries(value).flatMap(([name, nested]) =>
-    specifiersIn(`${field}.${name}`, nested),
-  );
-};
-
-const isOutsideDirectory = (pathModule: Path.Path, directory: string, target: string) => {
-  const fromDirectory = pathModule.relative(directory, target);
-  return (
-    fromDirectory === ".." ||
-    fromDirectory.startsWith("../") ||
-    pathModule.isAbsolute(fromDirectory)
-  );
-};
-
-export const dependenciesOutsideRepository = (
-  path: string,
-  manifest: typeof JSON_OBJECT.Type,
-  repository: { readonly root: string; readonly packageDirectory: string },
+export const findFileLayoutViolations = (
+  directory: string,
+  noteRefusedGrants: Effect.Effect<void> = Effect.void,
 ) =>
   Effect.gen(function* () {
-    const pathModule = yield* Path.Path;
-    const manifestDirectory = pathModule.join(
-      repository.packageDirectory,
-      pathModule.dirname(path),
-    );
-    return DEPENDENCY_FIELDS.flatMap((field) => specifiersIn(field, manifest[field])).flatMap(
-      ({ field, specifier }) => {
-        const localPath = localPathOf(specifier);
-        if (localPath === undefined) {
-          return [];
-        }
-        return isOutsideDirectory(
-          pathModule,
-          repository.root,
-          pathModule.resolve(manifestDirectory, localPath),
-        )
-          ? [new DependencyOutsideRepository({ location: path, field, specifier })]
-          : [];
-      },
-    );
-  });
-
-export const manifestViolations = (
-  path: string,
-  text: string,
-  repository: Parameters<typeof dependenciesOutsideRepository>[2],
-) =>
-  Effect.gen(function* () {
-    const manifest = packageManifestObject(path, text);
-    if (Result.isFailure(manifest)) {
-      return [manifest.failure];
-    }
-    const scriptsViolations = Predicate.hasProperty(manifest.success, "scripts")
-      ? [new PackageScriptsField({ location: path })]
-      : [];
-    return [
-      ...scriptsViolations,
-      ...(yield* dependenciesOutsideRepository(path, manifest.success, repository)),
-      ...packageEntriesNotTypeScript(path, manifest.success),
-      ...exportPathMismatches(path, manifest.success),
-      ...packageExportPatterns(path, manifest.success),
-    ];
-  });
-
-const ROOT_README = "README.md";
-
-const isMarkdownInDocs = (path: string) => isMarkdown(path) && isWithin(path, DOCS_DIRECTORY);
-
-const needsNoDocumentGrant = (path: string) => path === ROOT_README || isMarkdownInDocs(path);
-
-export const permissionGrantViolations = (
-  paths: readonly string[],
-  grants: Effect.Success<ReturnType<typeof loadedLintConfigIn>>,
-  nestedPackageDirectories: readonly string[] = [],
-) => {
-  const repositoryFiles = new Set(paths);
-  const generated = generatedPathsOf(grants);
-  const outermostPackageDirectories = outermostDirectoriesOf(nestedPackageDirectories);
-  const repositoryDirectories = new Set([
-    ...distinctDirectoriesOf([...paths, ...outermostPackageDirectories]),
-    ...outermostPackageDirectories,
-  ]);
-  const ownedDirectories = new Set([
-    ...distinctDirectoriesOf([
-      ...paths.filter((file) => !generated.has(file)),
-      ...outermostPackageDirectories,
-    ]),
-    ...outermostPackageDirectories,
-  ]);
-  const directoriesNeedingGrants = [...ownedDirectories].filter((directory) =>
-    isRootDirectoryOutsideTheLayout(directory),
-  );
-  const violations: (
-    | CannotImportTargetMissing
-    | DirectoryGrantedPermissions
-    | DirectoryGrantOnFile
-    | GrantedPathMissing
-    | RedundantGrant
-    | UngrantedDirectory
-    | UngrantedDocument
-  )[] = [];
-  const isGranted = (path: string, permission: (typeof PERMISSION_NAMES)[number]) =>
-    grants.some((grant) => grant.path === path && grant.allow.includes(permission));
-  for (const path of paths) {
-    const isUngrantedDocument =
-      isMarkdown(path) &&
-      !needsNoDocumentGrant(path) &&
-      !generated.has(path) &&
-      !isGranted(path, FILE_TYPE);
-    if (isUngrantedDocument) {
-      violations.push(new UngrantedDocument({ location: path }));
-    }
-  }
-  const holdsOnlyGrantedPatches = (directory: string) => {
-    const held = paths.filter((path) => isWithin(path, directory));
-    return held.length > 0 && held.every((path) => isGrantedPatchFile(path, grants));
-  };
-  for (const directory of directoriesNeedingGrants) {
-    const isGrantedDirectory =
-      isGranted(directory, DIRECTORY) ||
-      isGranted(directory, PATCH) ||
-      holdsOnlyGrantedPatches(directory);
-    if (!isGrantedDirectory) {
-      violations.push(new UngrantedDirectory({ location: directory }));
-    }
-  }
-  const isRepositoryDirectory = (path: string) => repositoryDirectories.has(path);
-  const exists = (path: string) => repositoryFiles.has(path) || isRepositoryDirectory(path);
-  for (const grant of grants) {
-    if (!exists(grant.path)) {
-      violations.push(new GrantedPathMissing({ path: grant.path }));
-    }
-    const grantsDirectoryToFile =
-      repositoryFiles.has(grant.path) && grant.allow.includes(DIRECTORY);
-    if (grantsDirectoryToFile) {
-      violations.push(new DirectoryGrantOnFile({ path: grant.path }));
-    }
-    const isDirectoryGrantedPermissions =
-      isRepositoryDirectory(grant.path) &&
-      (grant.allow.some((permission) => permission !== DIRECTORY && permission !== PATCH) ||
-        grant.services.length > 0);
-    if (isDirectoryGrantedPermissions) {
-      violations.push(new DirectoryGrantedPermissions({ path: grant.path }));
-    }
-    const grantsFileTypeToExistingFile =
-      repositoryFiles.has(grant.path) && grant.allow.includes(FILE_TYPE);
-    const grantsFileTypeToRootReadme = grantsFileTypeToExistingFile && grant.path === ROOT_README;
-    if (grantsFileTypeToRootReadme) {
-      violations.push(
-        new RedundantGrant({
-          path: grant.path,
-          permission: FILE_TYPE,
-          reason: "the root README.md needs no grant",
-        }),
-      );
-    }
-    const grantsFileTypeToMarkdownInDocs =
-      grantsFileTypeToExistingFile && isMarkdownInDocs(grant.path);
-    if (grantsFileTypeToMarkdownInDocs) {
-      violations.push(
-        new RedundantGrant({
-          path: grant.path,
-          permission: FILE_TYPE,
-          reason: `Markdown in ${DOCS_DIRECTORY}/ needs no grant`,
-        }),
-      );
-    }
-    for (const target of grant.cannotImport.filter((candidate) => !exists(candidate))) {
-      violations.push(new CannotImportTargetMissing({ path: grant.path, target }));
-    }
-    for (const target of grant.cannotImport.filter((candidate) =>
-      repeatsSourceNeverImportsScripts(grant.path, candidate),
-    )) {
-      violations.push(
-        new RedundantGrant({
-          path: grant.path,
-          permission: cannotImportPermission(target),
-          reason: `files in ${SOURCE_DIRECTORY}/ cannot import ${SCRIPTS_DIRECTORY}/`,
-        }),
-      );
-    }
-  }
-  return violations;
-};
-
-export const patchGrantViolations = (
-  manifest: typeof JSON_OBJECT.Type,
-  grants: Effect.Success<ReturnType<typeof loadedLintConfigIn>>,
-) => {
-  const patchedDependencies = patchedDependenciesOf(manifest);
-  if (Result.isFailure(patchedDependencies)) {
-    return [
-      new PatchedDependenciesMalformed({
-        location: PACKAGE_MANIFEST_FILE,
-        reason: patchedDependencies.failure.message,
-      }),
-    ];
-  }
-  const patches = Object.entries(patchedDependencies.success).map(([dependency, patchPath]) => ({
-    dependency,
-    patchPath: normalizedPath(patchPath),
-  }));
-  const patchPaths = new Set(patches.map(({ patchPath }) => patchPath));
-  const patchGrants = grants.filter((grant) => grant.allow.includes(PATCH));
-  const grantedPatchPaths = new Set(patchGrants.map((grant) => grant.path));
-  return [
-    ...patches.flatMap(({ dependency, patchPath }) => {
-      const patchesCheckOrTask = [CHECK_PACKAGE, TASK_PACKAGE].some((name) => {
-        const namesPackage = dependency === name;
-        const namesVersion = dependency.startsWith(`${name}@`);
-        return namesPackage || namesVersion;
-      });
-      const isGrantedPatch =
-        grantedPatchPaths.has(patchPath) || grantedPatchPaths.has(directoryOf(patchPath));
-      const patchIsAllowed = !patchesCheckOrTask && isGrantedPatch;
-      if (patchIsAllowed) {
-        return [];
-      }
-      const fields = { location: PACKAGE_MANIFEST_FILE, dependency, patchPath };
-      return [patchesCheckOrTask ? new CheckOrTaskPatched(fields) : new PatchNotGranted(fields)];
-    }),
-    ...patchGrants
-      .filter(
-        (grant) =>
-          !patchPaths.has(grant.path) &&
-          ![...patchPaths].some((patchPath) => directoryOf(patchPath) === grant.path),
-      )
-      .map((grant) => new UnlistedPatchGranted({ path: grant.path })),
-  ];
-};
-
-const repositoryOf = (directory: string) =>
-  Effect.gen(function* () {
-    const repositoryRoot = yield* Task.exec("git", ["rev-parse", "--show-toplevel"], {
-      cwd: directory,
-    }).pipe(
-      Effect.provideService(References.MinimumLogLevel, "Warn"),
-      Effect.catchTag("CommandFailed", (failure) =>
-        Effect.fail(new RepositoryRootNotFound({ directory, reason: failure.message })),
-      ),
-    );
-    const packageDirectory = yield* FileSystem.FileSystem.use((fileSystem) =>
-      fileSystem.realPath(directory),
-    );
-    return { root: repositoryRoot.trim(), packageDirectory };
-  });
-
-export const findFileLayoutViolations = (directory: string) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
     const pathModule = yield* Path.Path;
     const repository = yield* repositoryOf(directory);
-    const { packageFiles: paths, nestedPackageDirectories } = yield* listedPackageFiles(
-      directory,
-      [],
-    );
-    const grants = yield* loadedLintConfigIn(directory).pipe(
+    const project = yield* ProjectModel;
+    const { packageFiles: paths, nestedPackageDirectories } = yield* project.inventoryIn(directory);
+    const lintConfig = yield* project.lintConfigIn(directory).pipe(
       Effect.asSome,
-      Effect.catchTag(
-        "LintConfigRefused",
-        () => GRANTS_OF_A_REFUSED_CONFIG_ARE_REPORTED_BY_THE_LINT_CONFIG_TASK,
+      Effect.catchTag("LintConfigRefused", ({ violations }) =>
+        Effect.andThen(
+          violations.every((violation) => Predicate.isTagged(violation, "ConfigFileMissing"))
+            ? Effect.void
+            : noteRefusedGrants,
+          GRANTS_OF_A_REFUSED_CONFIG_ARE_REPORTED_BY_THE_LINT_CONFIG_TASK,
+        ),
       ),
     );
-    const rootManifest = yield* rootManifestIn(directory, paths);
-    const binaryFiles = listedBinaryFilesOf(rootManifest);
-    const generated = Option.match(grants, {
-      onNone: () => new Set<string>(),
-      onSome: generatedPathsOf,
+    const rootManifest = yield* project.rootManifestIn(directory);
+    const binaryFiles =
+      rootManifest === undefined ? undefined : yield* Effect.fromResult(rootManifest.binaryFiles);
+    const ownedPaths = yield* project.ownedFilesIn(directory);
+    const allPaths = Option.match(lintConfig, {
+      onNone: () => paths,
+      onSome: ({ generated }) => [...new Set([...paths, ...generated])],
     });
-    const ownedPaths = paths.filter((file) => !generated.has(file));
-    const listedPatches = listedPatchesOf(rootManifest);
+    const generated = Option.getOrUndefined(lintConfig)?.generated;
+    const patches = rootManifest?.patches ?? Result.succeed([]);
+    const listedPatches = Result.isSuccess(patches) ? patches.success : undefined;
     const isNamedByBunPatch = (path: string) =>
-      listedPatches.some(
+      listedPatches?.some(
         ({ dependency, patchPath }) =>
-          patchPath === path && fileNameOf(path) === bunPatchFileNameOf(dependency),
-      ) &&
-      Option.match(grants, {
-        onNone: () => false,
-        onSome: (found) => isGrantedPatchFile(path, found),
-      });
-    const ownedDirectories = new Set(
-      distinctDirectoriesOf([...ownedPaths, ...nestedPackageDirectories]),
+          patchPath === path &&
+          fileNameOf(path) === RULE_REGISTRY.patchGrant.fileNameOf(dependency),
+      ) === true &&
+      Option.exists(lintConfig, ({ grants }) => RULE_REGISTRY.patchGrant.covers(path, grants));
+    const ownedParents = enclosingDirectoriesAmong(ownedPaths);
+    const ownedDirectories = new Set([
+      ...ownedParents,
+      ...enclosingDirectoriesAmong(nestedPackageDirectories),
+    ]);
+    const outermostPackages = nestedPackageDirectories.filter(
+      (nested) => !isInsideAnyDirectory(nested, nestedPackageDirectories),
     );
-    const shapeExemptDirectories = Option.match(grants, {
+    const packageDirectories = directoriesOfPackage(allPaths, outermostPackages);
+    const shapeExemptDirectories = Option.match(lintConfig, {
       onNone: () => [],
-      onSome: (found) => directoriesExemptFromShapeRules(ownedDirectories, found),
+      onSome: ({ grants }) =>
+        RULE_REGISTRY.layoutGrants.directoriesExemptFromShapeRules(ownedDirectories, grants),
     });
     const isShapeChecked = ({ location }: { readonly location: string }) =>
       !shapeExemptDirectories.some((exempt) => isWithin(location, exempt));
-    const grantViolations = Option.match(grants, {
+    const grantViolations = Option.match(lintConfig, {
       onNone: () => [],
       onSome: (found) => [
-        ...permissionGrantViolations(
-          [...new Set([...paths, ...generated])],
+        ...RULE_REGISTRY.layoutGrants.permissionGrantViolations(
+          allPaths,
+          packageDirectories,
+          directoriesOfPackage(ownedPaths, outermostPackages),
           found,
-          nestedPackageDirectories,
+          isScript,
         ),
-        ...patchGrantViolations(rootManifest, found),
+        ...RULE_REGISTRY.layoutGrants.patchGrantViolations(patches, found.grants),
       ],
     });
     const fileViolations = yield* Effect.forEach(
-      paths.filter((file) => !generated.has(file) || isPackageManifest(file)),
+      paths.filter((file) => generated?.has(file) !== true || isPackageManifest(file)),
       (path) =>
         Effect.gen(function* () {
-          const found = pathViolations(path, isNamedByBunPatch(path));
+          const found = pathViolations(
+            path,
+            isNamedByBunPatch(path),
+            isShapeChecked({ location: path }),
+          );
           const isScriptFile = isScript(path);
           const isNeitherScriptNorManifest = !isScriptFile && !isPackageManifest(path);
           if (isNeitherScriptNorManifest) {
             return found;
           }
-          const text = yield* fileSystem.readFileString(pathModule.join(directory, path));
+          const file = pathModule.join(directory, path);
           return [
             ...found,
             ...(isScriptFile
-              ? sourceViolations(path, text, binaryFiles.has(path))
-              : yield* manifestViolations(path, text, repository)),
+              ? sourceViolations(path, yield* project.textAt(file), binaryFiles?.has(path))
+              : yield* manifestViolations(path, yield* project.manifestAt(file), repository)),
           ];
         }),
       { concurrency: "unbounded" },
     );
     const violations = [
       ...fileViolations.flat(),
-      ...directoryNameViolations(ownedPaths),
-      ...directoryShapeViolations(ownedPaths).filter((violation) => isShapeChecked(violation)),
-      ...directoriesHoldingOnlyADirectory(
-        [...new Set([...paths, ...generated])],
-        nestedPackageDirectories,
-      ).filter(
+      ...directoryNameViolations(ownedParents),
+      ...directoryShapeViolations(ownedPaths, ownedParents).filter((violation) =>
+        isShapeChecked(violation),
+      ),
+      ...directoriesHoldingOnlyADirectory(allPaths, packageDirectories).filter(
         (violation) => ownedDirectories.has(violation.location) && isShapeChecked(violation),
       ),
       ...packageRootViolations(ownedPaths),
@@ -735,6 +133,34 @@ export const findFileLayoutViolations = (directory: string) =>
       ...grantViolations,
     ];
     if (violations.length > 0) {
-      return yield* new FileLayoutViolations({ violations });
+      return yield* new RULE_REGISTRY.layout.Failure({ violations });
     }
   });
+
+const LAYOUT = RULE_REGISTRY.layout.task;
+
+const fileLayoutViolationsOfEachPackage = (noteRefusedGrants: Effect.Effect<void>) =>
+  inEachPackage(LAYOUT, (directory) =>
+    findFileLayoutViolations(directory, noteRefusedGrants).pipe(quietViolations(LAYOUT)),
+  );
+
+const lintConfigTaskOnceRefused = (refusedGrants: Ref.Ref<boolean>) =>
+  Effect.gen(function* () {
+    if (yield* Ref.get(refusedGrants)) {
+      yield* lintConfigFile;
+    }
+  });
+
+export const fileLayoutViolationsThenRefusedGrants = Effect.gen(function* () {
+  const refusedGrants = yield* Ref.make(false);
+  const refusal = lintConfigTaskOnceRefused(refusedGrants);
+  return yield* fileLayoutViolationsOfEachPackage(Ref.set(refusedGrants, true)).pipe(
+    Effect.catchTag("ReportedErrors", (layoutFailure) =>
+      refusal.pipe(
+        Effect.andThen(Effect.fail(layoutFailure)),
+        Effect.catchTag("AwaitedTaskFailed", () => Effect.fail(layoutFailure)),
+      ),
+    ),
+    Effect.andThen(refusal),
+  );
+});

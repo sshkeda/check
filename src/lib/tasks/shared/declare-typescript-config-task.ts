@@ -3,11 +3,14 @@ import { ReportedErrors } from "@sshkeda/task/errors";
 import type { PrintableError } from "@sshkeda/task/errors";
 import { Array as Arrays, Effect, Path } from "effect";
 
+import { RULE_REGISTRY } from "../../rule-registry/index.ts";
+import { ProjectModelForWorker } from "./build-the-project-model.ts";
 import { inEachPackage } from "./check-each-nested-package.ts";
 import { findTypeScriptConfigViolations } from "./find-unmet-typescript-config-requirements.ts";
+import { TYPESCRIPT_PROJECT_FILE } from "./load-typescript-project.ts";
 import { quietViolations } from "./print-failures-and-keep-detail-in-the-trace.ts";
-import { ProjectQueryCachesLive } from "./provide-project-query-caches.ts";
-import { TYPESCRIPT_PROJECT_FILE } from "./query-the-typescript-project.ts";
+
+const TYPESCRIPT_CONFIG = RULE_REGISTRY.typescriptConfig.check;
 
 const locatedFromThePackage = (
   path: Path.Path,
@@ -27,11 +30,12 @@ const locatedFromThePackage = (
 };
 
 export const typeScriptConfig = Task.make({
-  name: "typescript-config",
-  run: inEachPackage("typescript-config", (packageDirectory) =>
+  name: TYPESCRIPT_CONFIG,
+  worker: "parent",
+  run: inEachPackage(TYPESCRIPT_CONFIG, (packageDirectory) =>
     Path.Path.use((path) =>
       findTypeScriptConfigViolations(path.join(packageDirectory, TYPESCRIPT_PROJECT_FILE)).pipe(
-        quietViolations("typescript-config"),
+        quietViolations(TYPESCRIPT_CONFIG),
         Effect.mapError(
           ({ reportedErrors }) =>
             new ReportedErrors({
@@ -42,5 +46,5 @@ export const typeScriptConfig = Task.make({
         ),
       ),
     ),
-  ).pipe(Effect.provide(ProjectQueryCachesLive)),
+  ).pipe(Effect.provide(ProjectModelForWorker)),
 });

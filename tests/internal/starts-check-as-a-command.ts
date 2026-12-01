@@ -3,91 +3,77 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect, FileSystem, Path } from "effect";
 
-import { PROJECT_DIRECTORY_VARIABLE } from "../../src/lib/project-directory/index.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { theCheckCommand, makeProject as makeProjectWith } from "../shared/checked-project.ts";
-import { runTaskFile, taskStatesOf } from "../shared/run-task-files.ts";
-
-const makeProject = makeProjectWith.bind(undefined, REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT);
+import {
+  checkOutput,
+  checkOutputWithTranscript,
+  FULL_CHECK_PASSED,
+  STRICT_COMPILER_OPTIONS,
+} from "../shared/check-output.ts";
+import { makeProject } from "../shared/checked-project.ts";
 
 const MISNAMED_FILE = "error: [layout] Bad_Name.ts: NotKebabCase: Bad_Name.ts is not kebab-case";
 
-const USAGE_ERROR = 2;
-
-const TASKS_RUN_BY_LAYOUT = 2;
-
-const TASKS_RUN_BY_TYPED_CHECKS = 3;
-
-const commandOutcome = (
-  directory: string,
-  taskStateDirectory: string,
-  environment: Readonly<Record<string, string>> = {},
-  givenArguments = "",
-) =>
-  theCheckCommand.pipe(
-    Effect.flatMap((command) =>
-      runTaskFile(`${command}${givenArguments}`, {
-        cwd: directory,
-        taskStateDirectory,
-        env: environment,
-      }),
-    ),
-    Effect.map((printed) => ({ code: 0, printed })),
-    Effect.catchTag("CommandFailed", (failure) =>
-      Effect.succeed({ code: failure.code, printed: failure.standardOutput }),
-    ),
-  );
-
-const isOutputFileLine = (line: string) => / its output is in /u.test(line);
-
-const errorLines = (printed: string) =>
-  printed.split("\n").filter((line) => line.startsWith("error: ") && !isOutputFileLine(line));
-
-const CHECK_SOURCE_LOCATION = /^(?<prefix>error: \[start-directory\] )src\/[\w./-]+\.ts:\d+:\d+: /u;
-
-const refusalLines = (printed: string) =>
-  errorLines(printed).map((line) => line.replace(CHECK_SOURCE_LOCATION, "$<prefix>"));
-
-const reportedLines = (printed: string) =>
-  errorLines(printed)
-    .map((line) => line.replace(/\[[\d.]+ms\]$/u, ""))
-    .toSorted();
+const misnamedProject = makeProject(STRICT_COMPILER_OPTIONS, {
+  ".gitignore": "node_modules\n",
+  "index.ts": "export const COUNT = 1;\n",
+  "Bad_Name.ts": "export const BAD = 1;\n",
+});
 
 export const checksTheDirectoryItIsStartedIn = Task.make({
-  name: "the check command checks the directory it is started in and locates each report from it, even when the variable that carries the project directory to its tasks already names another directory",
+  name: "the Check command reports paths from its working directory with or without an inherited project directory",
   run: Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
-    const { directory, taskStateDirectory } = yield* makeProject({
-      ".gitignore": "node_modules\n",
-      "index.ts": "export const COUNT = 1;\n",
-      "Bad_Name.ts": "export const BAD = 1;\n",
-    });
+    const { directory, taskStateDirectory } = yield* misnamedProject;
     const elsewhere = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    const started = yield* commandOutcome(directory, taskStateDirectory);
-    const startedWithTheVariableSet = yield* commandOutcome(directory, taskStateDirectory, {
-      [PROJECT_DIRECTORY_VARIABLE]: elsewhere,
-    });
-    expect(started.code).toBe(1);
-    expect(startedWithTheVariableSet.code).toBe(1);
-    expect(started.printed).toContain(MISNAMED_FILE);
-    expect(reportedLines(startedWithTheVariableSet.printed)).toEqual(
-      reportedLines(started.printed),
-    );
-    expect(
-      started.printed.split("\n").filter((line) => /^(?:error: )?\[[\w-]+\] \//u.test(line)),
-    ).toEqual([]);
+    for (const environment of [{}, { SSHKEDA_CHECK_PROJECT_DIRECTORY: elsewhere }]) {
+      const { printed, ...output } = yield* checkOutputWithTranscript({
+        directory,
+        taskStateDirectory,
+        environment,
+        groupDiagnosticsByTask: true,
+      });
+      expect(output).toEqual({
+        status: 1,
+        tasks: {
+          ...FULL_CHECK_PASSED.tasks,
+          "bun-fmt": "failed",
+          check: "failed",
+          "checker-queries": "failed",
+          formatting: "failed",
+          layout: "failed",
+          oxlint: "failed",
+          "type-check": "failed",
+          "typed-checks": "failed",
+        },
+        diagnostics: [
+          "error: [bun-fmt] oxfmt.config.ts: ConfigFileMissing: does not exist",
+          "error: [checker-queries] Bad_Name.ts:1: export-placement UnusedExport: export BAD is used by nothing",
+          "error: [checker-queries] index.ts:1: export-placement UnusedExport: export COUNT is used by nothing",
+          "error: [layout] Bad_Name.ts: NotKebabCase: Bad_Name.ts is not kebab-case",
+          "error: [layout] Bad_Name.ts: MisplacedAtPackageRoot: is code at the package root",
+          "error: [layout] index.ts: MisplacedAtPackageRoot: is code at the package root",
+          "error: [oxlint] ToolExited: oxlint exited with code 1",
+          "error: [oxlint] oxlint.config.ts:1:1: import(newline-after-import): Expected 1 empty line after import statement not followed by another import.",
+          "error: [oxlint] oxlint.config.ts:2:16: typescript(no-unsafe-call): Unsafe call of a(n) `error` type typed value.",
+          "error: [type-check] ToolExited: bun exited with code 1",
+          "error: [type-check] oxlint.config.ts:1:28: TS7016: Could not find a declaration file for module '@sshkeda/check'. '<project>/node_modules/@sshkeda/check/index.js' implicitly has an 'any' type.",
+        ],
+      });
+      expect(printed).not.toMatch(/^(?:error: )?\[[\w-]+\] \//mu);
+    }
   }).pipe(Effect.scoped),
 });
 
 export const keepsPathsThatOnlyContainTheProjectPath = Task.make({
-  name: "the check command leaves alone a path outside the project that merely contains the project's path, so two imports of different outside files stay two findings that name each file",
+  name: "the Check command names two different outside files, including one whose path contains the project directory",
   run: Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const parent = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
     const { directory, taskStateDirectory } = yield* makeProject(
+      STRICT_COMPILER_OPTIONS,
       { ".gitignore": "node_modules\n" },
-      "lintConfig({})",
+      undefined,
       {},
       parent,
     );
@@ -101,48 +87,52 @@ export const keepsPathsThatOnlyContainTheProjectPath = Task.make({
       path.join(directory, "index.ts"),
       `import { DEPENDENCY as FIRST } from "${containingTheProjectPath}";\nimport { DEPENDENCY as SECOND } from "${besideIt}";\n\nexport const COUNT = [FIRST, SECOND];\n`,
     );
-    const { printed } = yield* commandOutcome(directory, taskStateDirectory);
-    const namingEach = (outside: string) =>
-      printed.split("\n").filter((line) => line.startsWith("error: [") && line.includes(outside));
-    expect(namingEach(containingTheProjectPath)).not.toEqual([]);
-    expect(
-      namingEach(besideIt).filter((line) => !line.includes(containingTheProjectPath)),
-    ).not.toEqual([]);
+    const output = yield* checkOutput({
+      directory,
+      taskStateDirectory,
+      selectors: ["checker-queries"],
+      paths: [
+        [containingTheProjectPath, "<containing>"],
+        [besideIt, "<beside>"],
+      ],
+    });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "checker-queries": "failed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] index.ts:1: import-boundaries ImportOutsidePackage: imports <containing>, which resolves to <containing> outside the package",
+        "error: [checker-queries] index.ts:2: import-boundaries ImportOutsidePackage: imports <beside>, which resolves to <beside> outside the package",
+        "error: [checker-queries] index.ts:4: export-placement UnusedExport: export COUNT is used by nothing",
+      ],
+    });
+  }).pipe(Effect.scoped),
+});
+
+export const refusesAnUnknownFlag = Task.make({
+  name: "the Check command rejects an unread flag before any task starts",
+  run: Effect.gen(function* () {
+    const { directory, taskStateDirectory } = yield* misnamedProject;
+    const { printed, ...output } = yield* checkOutputWithTranscript({
+      directory,
+      taskStateDirectory,
+      selectors: ["--fix"],
+    });
+    expect(output).toEqual({
+      status: 2,
+      tasks: {},
+      diagnostics: ["error: FlagNotRead: the flag --fix is not read by any task"],
+    });
+    expect(printed).not.toContain("[check]");
   }).pipe(Effect.scoped),
 });
 
 export const refusesToRunWithoutAProjectToCheck = Task.make({
-  name: "the check command fails with one line naming why, and runs no other check, when it is given a flag no task reads, when its directory has no package.json and when its directory is outside a git repository, where start-directory names why and check, which only awaited it, prints no error of its own",
-  run: Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const { directory, taskStateDirectory } = yield* makeProject({
-      ".gitignore": "node_modules\n",
-      "index.ts": "export const COUNT = 1;\n",
-    });
-    const bare = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    const unversioned = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-    yield* fileSystem.writeFileString(path.join(unversioned, "package.json"), "{}\n");
-    const givenAFlag = yield* commandOutcome(directory, taskStateDirectory, {}, " --fix");
-    expect(givenAFlag.code).toBe(USAGE_ERROR);
-    expect(errorLines(givenAFlag.printed)).toEqual([
-      "error: FlagNotRead: the flag --fix is not read by any task",
-    ]);
-    expect(givenAFlag.printed).not.toContain("[check]");
-    for (const [startedIn, refusal] of [
-      [bare, `PackageManifestMissing: ${bare} has no package.json`],
-      [unversioned, `RepositoryNotFound: ${unversioned} is not inside a git repository`],
-    ] as const) {
-      const { code, printed } = yield* commandOutcome(startedIn, taskStateDirectory);
-      expect(code).toBe(1);
-      expect(refusalLines(printed)).toEqual([`error: [start-directory] ${refusal}`]);
-      expect(printed).toContain("failed: [start-directory] (1 of 2 tasks)");
-    }
-  }).pipe(Effect.scoped),
-});
-
-export const refusesToStartOneCheckWithoutAProjectToCheck = Task.make({
-  name: "a check started by name fails with the same line naming why as the check command, and runs no check, when its directory has no package.json and when its directory is outside a git repository",
+  name: "the full Check command and named checks stop when a package manifest or repository is missing",
   run: Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -150,47 +140,80 @@ export const refusesToStartOneCheckWithoutAProjectToCheck = Task.make({
     const unversioned = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
     const taskStateDirectory = yield* fileSystem.makeTempDirectoryScoped();
     yield* fileSystem.writeFileString(path.join(unversioned, "package.json"), "{}\n");
-    for (const [startedIn, refusal] of [
-      [bare, `PackageManifestMissing: ${bare} has no package.json`],
-      [unversioned, `RepositoryNotFound: ${unversioned} is not inside a git repository`],
+    for (const [directory, refusal] of [
+      [bare, "PackageManifestMissing: <project> has no package.json"],
+      [unversioned, "RepositoryNotFound: <project> is not inside a git repository"],
     ] as const) {
-      for (const [startedTask, taskCount] of [
-        ["layout", TASKS_RUN_BY_LAYOUT],
-        ["typed-checks", TASKS_RUN_BY_TYPED_CHECKS],
+      for (const [selectors, tasks, summary] of [
+        [
+          [],
+          { check: "failed", "start-directory": "failed" },
+          "failed: [start-directory] (1 of 2 tasks)",
+        ],
+        [
+          ["layout"],
+          { layout: "failed", "start-directory": "failed" },
+          "failed: [start-directory] (1 of 2 tasks)",
+        ],
+        [
+          ["typed-checks"],
+          { "start-directory": "failed", "typed-checks": "failed", "typescript-config": "failed" },
+          "failed: [start-directory] (1 of 3 tasks)",
+        ],
       ] as const) {
-        const { code, printed } = yield* commandOutcome(
-          startedIn,
+        const { printed, ...output } = yield* checkOutputWithTranscript({
+          directory,
           taskStateDirectory,
-          {},
-          ` ${startedTask}`,
-        );
-        expect(code).toBe(1);
-        expect(refusalLines(printed)).toEqual([`error: [start-directory] ${refusal}`]);
-        expect(printed).toContain(`failed: [start-directory] (1 of ${taskCount} tasks)`);
+          selectors,
+        });
+        expect(output).toEqual({
+          status: 1,
+          tasks,
+          diagnostics: [`error: [start-directory] ${refusal}`],
+        });
+        expect(printed).toContain(summary);
       }
     }
   }).pipe(Effect.scoped),
 });
 
 export const startsOneCheckByName = Task.make({
-  name: "a check started by name in a project runs that check and no other, and does not point at the guide",
+  name: "the Check command runs only layout and its prerequisite when asked for layout, and prints no guide link",
   run: Effect.gen(function* () {
-    const { directory, taskStateDirectory } = yield* makeProject({
-      ".gitignore": "node_modules\n",
-      "index.ts": "export const COUNT = 1;\n",
-      "Bad_Name.ts": "export const BAD = 1;\n",
+    const { directory, taskStateDirectory } = yield* misnamedProject;
+    const { printed, ...output } = yield* checkOutputWithTranscript({
+      directory,
+      taskStateDirectory,
+      selectors: ["layout"],
     });
-    const { code, printed } = yield* commandOutcome(directory, taskStateDirectory, {}, " layout");
-    expect(code).toBe(1);
-    expect(printed).toContain(MISNAMED_FILE);
-    expect(reportedLines(printed).filter((line) => !line.startsWith("error: [layout] "))).toEqual(
-      [],
-    );
-    expect(yield* taskStatesOf(printed)).toContainEqual({
-      task: "start-directory",
-      state: "passed",
+    expect(output).toEqual({
+      status: 1,
+      tasks: { "start-directory": "passed", layout: "failed" },
+      diagnostics: [
+        MISNAMED_FILE,
+        "error: [layout] Bad_Name.ts: MisplacedAtPackageRoot: is code at the package root",
+        "error: [layout] index.ts: MisplacedAtPackageRoot: is code at the package root",
+      ],
     });
     expect(printed).toContain("failed: [layout] (1 of 2 tasks)");
     expect(printed).not.toContain("how-to-make-check-pass.md");
+  }).pipe(Effect.scoped),
+});
+
+export const reportsGitRefusalInARepository = Task.make({
+  name: "the Check command reports the Git error when a repository has invalid config",
+  run: Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { directory, taskStateDirectory } = yield* misnamedProject;
+    yield* fileSystem.writeFileString(path.join(directory, ".git/config"), "[core\n");
+    const output = yield* checkOutput({ directory, taskStateDirectory, selectors: ["layout"] });
+    expect(output).toEqual({
+      status: 1,
+      tasks: { "start-directory": "failed", layout: "failed" },
+      diagnostics: [
+        "error: [start-directory] RepositoryLookupFailed: fatal: bad config line 1 in file .git/config",
+      ],
+    });
   }).pipe(Effect.scoped),
 });

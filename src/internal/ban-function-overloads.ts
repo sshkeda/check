@@ -1,6 +1,9 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+import { constantValue, effectModuleOperation } from "./resolve-what-an-expression-imports.ts";
+
 const unexported = (member: ESTree.Node) => {
   const isExport =
     member.type === "ExportNamedDeclaration" || member.type === "ExportDefaultDeclaration";
@@ -56,13 +59,29 @@ const namedFunctionMember = (
 };
 
 export const noOverloads = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      overload: "{{name}} is overloaded",
-    },
-  },
+  meta: RULE_REGISTRY.overloads.meta,
   create(context) {
+    const { dualBinding } = RULE_REGISTRY.overloads;
+    const declaresDualSignatures = (node: ESTree.TSTypeLiteral) => {
+      const annotation = node.parent;
+      const binding = annotation.parent;
+      const declarator = binding?.parent;
+      const isVariableAnnotation =
+        annotation.type === "TSTypeAnnotation" &&
+        binding?.type === "Identifier" &&
+        declarator?.type === "VariableDeclarator" &&
+        declarator.id === binding;
+      const initializer = isVariableAnnotation ? declarator.init : null;
+      return (
+        initializer?.type === "CallExpression" &&
+        node.members.every((member) => member.type === "TSCallSignatureDeclaration") &&
+        effectModuleOperation(
+          constantValue(initializer.callee, context.sourceCode),
+          context.sourceCode,
+          dualBinding.module,
+        ) === dualBinding.member
+      );
+    };
     const reportOverloads = (members: readonly ESTree.Node[]) => {
       const declarationsByName = Map.groupBy(
         members.flatMap((member) => {
@@ -96,7 +115,9 @@ export const noOverloads = defineRule({
         reportOverloads(node.body);
       },
       TSTypeLiteral: (node) => {
-        reportOverloads(node.members);
+        if (!declaresDualSignatures(node)) {
+          reportOverloads(node.members);
+        }
       },
     };
   },

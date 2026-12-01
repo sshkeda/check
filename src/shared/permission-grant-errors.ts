@@ -16,8 +16,6 @@ export class MalformedGrant extends Schema.TaggedError<MalformedGrant>()("Malfor
   }
 }
 
-export const cannotImportPermission = (target: string) => `cannotImport: ["${target}"]`;
-
 export class RedundantGrant extends Schema.TaggedError<RedundantGrant>()("RedundantGrant", {
   path: Schema.String,
   permission: Schema.String,

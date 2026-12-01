@@ -1,18 +1,14 @@
 import type { ESTree } from "@oxlint/plugins";
 import { defineRule } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { effectOperation, resolvedVariable } from "./resolve-what-an-expression-imports.ts";
 
 const innermostMemberObject = (node: ESTree.Node): ESTree.Node =>
   node.type === "MemberExpression" ? innermostMemberObject(node.object) : node;
 
 export const noErrorInstanceof = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      tagged: "instanceof tests a value reached from the parameter of Effect.{{operation}}",
-    },
-  },
+  meta: RULE_REGISTRY.errorInstanceof.meta,
   create(context) {
     return {
       BinaryExpression(node) {

@@ -1,13 +1,4 @@
-import {
-  Array as Arrays,
-  Context,
-  Effect,
-  FileSystem,
-  Layer,
-  Path,
-  Predicate,
-  Schema,
-} from "effect";
+import { Cache, Context, Effect, FileSystem, Layer, Path, Predicate, Schema } from "effect";
 import type {
   CallExpression,
   Node,
@@ -15,102 +6,55 @@ import type {
   SourceFile,
 } from "typescript/unstable/ast";
 import {
-  isArrowFunction,
   isCallExpression,
-  isCallSignatureDeclaration,
-  isClassDeclaration,
-  isFunctionDeclaration,
-  isFunctionExpression,
-  isFunctionTypeNode,
-  isIdentifier,
-  isInterfaceDeclaration,
-  isMethodDeclaration,
-  isMethodSignatureDeclaration,
-  isPropertyAssignment,
-  isPropertySignatureDeclaration,
   isShorthandPropertyAssignment,
   isSourceFile,
-  isTypeLiteralNode,
-  isVariableDeclaration,
 } from "typescript/unstable/ast/is";
 import { SymbolFlags } from "typescript/unstable/async";
-import type { Checker, Program, Symbol as TypeScriptSymbol, Type } from "typescript/unstable/async";
+import type {
+  Checker,
+  NodeHandle,
+  Symbol as TypeScriptSymbol,
+  Type,
+} from "typescript/unstable/async";
 
 import { isDeclarationFile, isScript, packagePathOf } from "./classify-files-by-role.ts";
-import { ownedFilesAmong } from "./list-owned-files.ts";
+import { compiledFilesOf, makeTypeScriptProject } from "./load-typescript-project.ts";
 import {
-  existingPackageFiles,
-  isInsideAnyDirectory,
-  nestedPackageDirectoriesAmong,
-} from "./list-package-files.ts";
-import {
-  AbsoluteProjectReference,
-  ProgramFilesOutsideProject,
-  ProjectReferencesUndecodable,
   TypeScriptApiFailed,
-  TypeScriptApiProcessStopped,
-  TypeScriptConfigUnparsable,
-  TypeScriptProjectFileMissing,
   TypeScriptReturnedNothing,
 } from "./project-config-and-tool-errors.ts";
+import { ProjectConfigs } from "./read-project-configs.ts";
+import { declaredCallee } from "./read-typescript-callee-declarations.ts";
+import {
+  resolveTypeScriptNode,
+  CONCURRENT_TYPESCRIPT_REQUESTS,
+  isInNodeModules,
+  packageFileOf,
+  typeScriptRequest,
+} from "./request-typescript-facts.ts";
 import { absolutePathOf } from "./resolve-absolute-paths.ts";
 import { openedApi } from "./watch-the-typescript-api-process.ts";
 
-export const TYPESCRIPT_PROJECT_FILE = "tsconfig.json";
-
-export const CONCURRENT_TYPESCRIPT_REQUESTS = 32;
-
-const NODE_MODULES_DIRECTORY = "node_modules";
-
-export const packageFileOf = (projectDirectory: string, fileName: string) => {
-  const projectPrefix = `${projectDirectory}/`;
-  const searchedPath = fileName.toLowerCase().startsWith(projectPrefix.toLowerCase())
-    ? fileName.slice(projectPrefix.length)
-    : fileName;
-  const segments = searchedPath.split("/");
-  const installedAt = segments.lastIndexOf(NODE_MODULES_DIRECTORY);
-  return installedAt === -1
-    ? undefined
-    : segments
-        .slice(installedAt + 1)
-        .join("/")
-        .toLowerCase();
-};
-
-const isInNodeModules = (projectDirectory: string, fileName: string) =>
-  packageFileOf(projectDirectory, fileName) !== undefined;
-
 const isLibraryFile = (projectDirectory: string, fileName: string) =>
   isInNodeModules(projectDirectory, fileName) || isDeclarationFile(fileName);
-
-const COMPILER_OPTIONS = Schema.Record(Schema.String, Schema.Json);
 
 export const CUSTOM_CONDITIONS = Schema.Struct({
   customConditions: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 
-const PROJECT_REFERENCES = Schema.Struct({
-  references: Schema.optionalKey(Schema.Array(Schema.Struct({ path: Schema.String }))),
-});
-
-const isProcessStopped = Schema.is(TypeScriptApiProcessStopped);
-
-export const typeScriptRequest = <Value>(operation: string, request: () => Promise<Value>) =>
-  Effect.tryPromise({
-    try: request,
-    catch: (cause) =>
-      new TypeScriptApiFailed({
-        operation,
-        reason: isProcessStopped(cause) ? cause.reason : String(cause),
-      }),
-  });
-
-export const typeMembers = (type: Type) =>
+export const typeMembers = (checker: Checker, type: Type) =>
   type.isUnionType()
-    ? typeScriptRequest("read union members", () => type.getTypes())
+    ? typeScriptRequest(checker, "read union members", () => type.getTypes())
     : Effect.succeed([type]);
 
+const CALLS_BY_SOURCE = new WeakMap<SourceFile, readonly CallExpression[]>();
+
 export const callsIn = (sourceFile: SourceFile) => {
+  const found = CALLS_BY_SOURCE.get(sourceFile);
+  if (found !== undefined) {
+    return found;
+  }
   const calls: CallExpression[] = [];
   const visit = (node: Node) => {
     if (isCallExpression(node)) {
@@ -119,19 +63,67 @@ export const callsIn = (sourceFile: SourceFile) => {
     node.forEachChild(visit);
   };
   sourceFile.forEachChild(visit);
+  CALLS_BY_SOURCE.set(sourceFile, calls);
   return calls;
 };
 
+const sharedCheckerQuery = <Input, Value, Failure>(
+  read: (checker: Checker, input: Input) => Effect.Effect<Value, Failure>,
+  keyOf: (input: Input) => Node | number | string,
+) => {
+  const queries = new WeakMap<
+    Checker,
+    Map<Node | number | string, Effect.Effect<Value, Failure>>
+  >();
+  return (checker: Checker, input: Input) =>
+    Effect.gen(function* () {
+      const forChecker =
+        queries.get(checker) ?? new Map<Node | number | string, Effect.Effect<Value, Failure>>();
+      queries.set(checker, forChecker);
+      const key = keyOf(input);
+      const cached = forChecker.get(key);
+      if (cached !== undefined) {
+        return yield* cached;
+      }
+      const query = yield* Effect.cached(read(checker, input));
+      const published = forChecker.get(key) ?? query;
+      forChecker.set(key, published);
+      return yield* published;
+    });
+};
+
+const signatureAt = (checker: Checker, call: Node) =>
+  typeScriptRequest(checker, "resolve a call signature", () => checker.getResolvedSignature(call));
+
+export const callSignatureAt = sharedCheckerQuery(signatureAt, (call) => call);
+
+const readCallDeclaration = (checker: Checker, handle: NodeHandle) =>
+  resolveTypeScriptNode(checker, "read a call's declaration", handle).pipe(
+    Effect.map(declaredCallee),
+  );
+
+export const callDeclarationAt = sharedCheckerQuery(
+  readCallDeclaration,
+  (handle) => `${handle.path}:${handle.index}`,
+);
+
 export const requiredTypeScriptRequest = <Value>(
+  owner: Parameters<typeof typeScriptRequest>[0],
   operation: string,
   request: () => Promise<Value | undefined>,
 ) =>
-  typeScriptRequest(operation, request).pipe(
+  typeScriptRequest(owner, operation, request).pipe(
     Effect.filterOrFail(
       Predicate.isNotUndefined,
       () => new TypeScriptReturnedNothing({ operation }),
     ),
   );
+
+const aliasedSymbol = sharedCheckerQuery(
+  (checker, symbol: TypeScriptSymbol) =>
+    typeScriptRequest(checker, "follow an import alias", () => checker.getAliasedSymbol(symbol)),
+  (symbol) => symbol.id,
+);
 
 export const followedImportAliases = (
   checker: Checker,
@@ -139,14 +131,15 @@ export const followedImportAliases = (
 ) =>
   Effect.forEach(symbols, (symbol) => {
     const isImportAlias = symbol !== undefined && (symbol.flags & SymbolFlags.Alias) !== 0;
-    return isImportAlias
-      ? typeScriptRequest("follow an import alias", () => checker.getAliasedSymbol(symbol))
-      : Effect.succeed(symbol);
+    return isImportAlias ? aliasedSymbol(checker, symbol) : Effect.succeed(symbol);
   });
 
 export const resolvedSymbols = (checker: Checker, references: readonly Node[]) =>
   Effect.gen(function* () {
-    const symbols = yield* typeScriptRequest("resolve referenced symbols", () =>
+    if (references.length === 0) {
+      return [];
+    }
+    const symbols = yield* typeScriptRequest(checker, "resolve referenced symbols", () =>
       checker.getSymbolAtLocation(references),
     );
     return yield* followedImportAliases(checker, symbols);
@@ -159,284 +152,73 @@ export const nodePosition = (sourceFile: SourceFile, node: Node) => {
   return { line: location.line + 1, column: location.character + 1 };
 };
 
-const parsedProjectFile = (configFile: string) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const text = yield* fileSystem
-      .readFileString(configFile)
-      .pipe(
-        Effect.catchReason("PlatformError", "NotFound", () =>
-          Effect.fail(new TypeScriptProjectFileMissing({ projectFile: configFile })),
-        ),
-      );
-    return yield* Effect.try({
-      try: () => Bun.JSONC.parse(text),
-      catch: (cause) =>
-        new TypeScriptConfigUnparsable({ projectFile: configFile, reason: String(cause) }),
-    });
+const makeTypeScriptProjects = Effect.gen(function* () {
+  const scope = yield* Effect.scope;
+  const { ownedFilesAmong } = yield* ProjectConfigs;
+  return yield* Cache.make({
+    capacity: Infinity,
+    lookup: (projectFile: string) => makeTypeScriptProject(projectFile, scope, ownedFilesAmong),
   });
+});
 
-const referencesOf = (configFile: string) =>
-  Effect.gen(function* () {
-    const parsed = yield* parsedProjectFile(configFile);
-    const decoded = yield* Schema.decodeUnknownEffect(PROJECT_REFERENCES)(parsed).pipe(
-      Effect.mapError(
-        (error) =>
-          new ProjectReferencesUndecodable({ projectFile: configFile, reason: error.message }),
-      ),
-    );
-    return decoded.references ?? [];
-  });
+class TypeScriptProjects extends Context.Service<
+  TypeScriptProjects,
+  Effect.Success<typeof makeTypeScriptProjects>
+>()("@sshkeda/check/TypeScriptProjects") {}
+
+export const TypeScriptProjectsLive = Layer.effect(TypeScriptProjects, makeTypeScriptProjects);
+
+const typeScriptProjectFor = (projectFile: string) =>
+  Path.Path.use((path) =>
+    TypeScriptProjects.use((projects) => Cache.get(projects, path.normalize(projectFile))),
+  );
 
 export const projectConfigFiles = (projectFile: string) =>
-  Effect.gen(function* () {
-    const path = yield* Path.Path;
-    const configFiles = [path.normalize(projectFile)];
-    for (const configFile of configFiles) {
-      for (const reference of yield* referencesOf(configFile)) {
-        if (path.isAbsolute(reference.path)) {
-          return yield* new AbsoluteProjectReference({
-            projectFile: configFile,
-            reference: reference.path,
-          });
-        }
-        const referenced = path.join(path.dirname(configFile), reference.path);
-        const referencedConfigFile = referenced.endsWith(".json")
-          ? referenced
-          : path.join(referenced, TYPESCRIPT_PROJECT_FILE);
-        if (!configFiles.includes(referencedConfigFile)) {
-          configFiles.push(referencedConfigFile);
-        }
-      }
-    }
-    return configFiles;
-  });
+  typeScriptProjectFor(projectFile).pipe(Effect.flatMap(({ configFiles }) => configFiles));
 
-const parseCompilerOptionsAndInputs = (configFile: string) =>
-  Effect.gen(function* () {
-    const path = yield* Path.Path;
-    const api = yield* openedApi(new Map());
-    const absoluteConfigFile = yield* absolutePathOf(configFile);
-    const configDirectory = path.dirname(absoluteConfigFile);
-    const parsed = yield* typeScriptRequest(`parse ${configFile}`, () =>
-      api.parseConfigFile(absoluteConfigFile),
-    );
-    const options = yield* Schema.decodeUnknownEffect(COMPILER_OPTIONS)(parsed.options);
-    const compilesFiles = parsed.fileNames.length > 0;
-    const relativeToConfigDirectory = (value: Schema.Json) => {
-      const isAbsolutePath = Predicate.isString(value) && path.isAbsolute(value);
-      return isAbsolutePath ? path.relative(configDirectory, value) : value;
-    };
-    const effectiveOptions = Object.fromEntries(
-      Object.entries(options).map(([optionName, value]) => [
-        optionName,
-        Array.isArray(value)
-          ? value.map((item: Schema.Json) => relativeToConfigDirectory(item))
-          : relativeToConfigDirectory(value),
-      ]),
-    );
-    return { effectiveOptions, compilesFiles };
-  }).pipe(Effect.scoped);
+const compilerOptionsAndInputsFor = (projectFile: string, configFile: string) =>
+  Path.Path.use((path) =>
+    typeScriptProjectFor(projectFile).pipe(
+      Effect.flatMap(({ compilerOptionsAndInputs }) =>
+        compilerOptionsAndInputs(path.normalize(configFile)),
+      ),
+    ),
+  );
+
+export const effectiveCompilerOptions = (projectFile: string, configFile = projectFile) =>
+  compilerOptionsAndInputsFor(projectFile, configFile).pipe(
+    Effect.map(({ effectiveOptions }) => effectiveOptions),
+  );
+
+export const compilesFiles = (projectFile: string, configFile: string) =>
+  compilerOptionsAndInputsFor(projectFile, configFile).pipe(Effect.map(({ compiles }) => compiles));
 
 export const includedFiles = (projectFile: string) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
     const projectDirectory = path.dirname(yield* absolutePathOf(projectFile));
-    const api = yield* openedApi(new Map());
-    const parsedConfigs = yield* Effect.forEach(
-      yield* projectConfigFiles(projectFile),
-      (configFile) =>
-        absolutePathOf(configFile).pipe(
-          Effect.flatMap((absoluteConfigFile) =>
-            typeScriptRequest(`parse ${configFile}`, () => api.parseConfigFile(absoluteConfigFile)),
-          ),
-        ),
-    );
+    const { configFiles, parsedConfig } = yield* typeScriptProjectFor(projectFile);
+    const configs = yield* Effect.forEach(yield* configFiles, parsedConfig);
     return new Set(
-      parsedConfigs.flatMap(({ fileNames }) =>
+      configs.flatMap(({ fileNames }) =>
         fileNames.map((fileName) => path.relative(projectDirectory, fileName)),
       ),
     );
-  }).pipe(Effect.scoped);
-
-const openedPrograms = (
-  configFiles: readonly string[],
-  sourceTextOverrides: ReadonlyMap<string, string>,
-) =>
-  Effect.gen(function* () {
-    const api = yield* openedApi(sourceTextOverrides);
-    const snapshot = yield* typeScriptRequest("load the project", () =>
-      api.updateSnapshot({ openProjects: [...configFiles] }),
-    );
-    return yield* Effect.forEach(configFiles, (configFile) => {
-      const project = snapshot.getProject(configFile);
-      return project === undefined
-        ? new TypeScriptApiFailed({
-            operation: "load the project",
-            reason: `${configFile} is not a project`,
-          })
-        : Effect.succeed(project);
-    });
   });
 
-const compiledFilesOf = (
-  projectFile: string,
-  projects: readonly (readonly [configFile: string, project: { readonly program: Program }])[],
-) =>
-  Effect.gen(function* () {
-    const path = yield* Path.Path;
-    const projectDirectory = path.dirname(yield* absolutePathOf(projectFile));
-    const listedFilesOfEachProject = yield* Effect.forEach(projects, ([configFile, { program }]) =>
-      typeScriptRequest("list the program files", () => program.getSourceFileNames()).pipe(
-        Effect.map((fileNames) => ({
-          configFile,
-          program,
-          fileNames: fileNames.filter((fileName) => path.isAbsolute(fileName)),
-        })),
-      ),
-    );
-    const everyListedFile = listedFilesOfEachProject.flatMap(({ fileNames }) => fileNames);
-    const listedFiles = everyListedFile.filter(
-      (fileName) => !isInNodeModules(projectDirectory, fileName),
-    );
-    const pathsFromProjectDirectory = listedFiles.map((fileName) =>
-      path.relative(projectDirectory, fileName),
-    );
-    const [firstListedFile] = listedFiles;
-    const everyListedFileIsOutsideTheProject =
-      firstListedFile !== undefined &&
-      pathsFromProjectDirectory.every((relativePath) => relativePath.startsWith(".."));
-    if (everyListedFileIsOutsideTheProject) {
-      return yield* new ProgramFilesOutsideProject({ projectFile, listedFile: firstListedFile });
-    }
-    const projectFilesOutsideNodeModules = everyListedFile.filter(
-      (fileName) => !isInNodeModules(projectDirectory, fileName),
-    );
-    const nestedPackageDirectories = yield* nestedPackageDirectoriesAmong(
-      projectDirectory,
-      projectFilesOutsideNodeModules
-        .map((fileName) => path.relative(projectDirectory, fileName))
-        .filter((relativePath) => !relativePath.startsWith("..")),
-    );
-    const isOutsidePackage = (relativePath: string) =>
-      relativePath.startsWith("..") || isInsideAnyDirectory(relativePath, nestedPackageDirectories);
-    const isPackageScript = (relativePath: string) =>
-      !isOutsidePackage(relativePath) && isScript(relativePath);
-    const packageFiles = pathsFromProjectDirectory.filter((relativePath) =>
-      isPackageScript(relativePath),
-    );
-    return {
-      packageFiles: [...new Set(packageFiles)].toSorted(),
-      listedFilesOfEachProject,
-      isPackageScriptFile: (fileName: string) =>
-        !isInNodeModules(projectDirectory, fileName) &&
-        isPackageScript(path.relative(projectDirectory, fileName)),
-    };
-  });
-
-const listProgramFiles = (projectFile: string) =>
-  Effect.gen(function* () {
-    const path = yield* Path.Path;
-    const projectDirectory = path.dirname(yield* absolutePathOf(projectFile));
-    const configFiles = yield* projectConfigFiles(projectFile);
-    const projects = yield* openedPrograms(configFiles, new Map());
-    const { listedFilesOfEachProject, isPackageScriptFile, ...compiledFiles } =
-      yield* compiledFilesOf(projectFile, Arrays.zip(configFiles, projects));
-    const packageSourceFilesOfEachProject = yield* Effect.forEach(
-      listedFilesOfEachProject,
-      ({ configFile, program, fileNames }) =>
-        Effect.forEach(
-          fileNames.filter((fileName) => isPackageScriptFile(fileName)),
-          (fileName) =>
-            requiredTypeScriptRequest("read a source file", () =>
-              program.getSourceFile(fileName),
-            ).pipe(
-              Effect.map(
-                (sourceFile) =>
-                  [
-                    path.relative(projectDirectory, fileName),
-                    {
-                      isDeclarationFile: sourceFile.isDeclarationFile,
-                      scriptKind: sourceFile.scriptKind,
-                    },
-                  ] as const,
-              ),
-            ),
-          { concurrency: CONCURRENT_TYPESCRIPT_REQUESTS },
-        ).pipe(Effect.map((sourceFiles) => ({ configFile, sourceFiles: new Map(sourceFiles) }))),
-    );
-    return { ...compiledFiles, packageSourceFilesOfEachProject };
-  }).pipe(Effect.scoped);
-
-const makeTypeScriptProjectListings = Effect.gen(function* () {
-  const services = yield* Effect.context<
-    | Effect.Services<ReturnType<typeof listProgramFiles>>
-    | Effect.Services<ReturnType<typeof parseCompilerOptionsAndInputs>>
-  >();
-  const parsedWithTheRunServices = (configFile: string) =>
-    parseCompilerOptionsAndInputs(configFile).pipe(Effect.provide(services));
-  const listedWithTheRunServices = (projectFile: string) =>
-    listProgramFiles(projectFile).pipe(Effect.provide(services));
-  const compilerOptionsAndInputsByConfigFile = new Map<
-    string,
-    ReturnType<typeof parsedWithTheRunServices>
-  >();
-  const programFilesByProject = new Map<string, ReturnType<typeof listedWithTheRunServices>>();
-  return {
-    compilerOptionsAndInputs: (configFile: string) =>
-      Effect.gen(function* () {
-        const cachedParse =
-          compilerOptionsAndInputsByConfigFile.get(configFile) ??
-          (yield* Effect.cached(parsedWithTheRunServices(configFile)));
-        compilerOptionsAndInputsByConfigFile.set(configFile, cachedParse);
-        return yield* cachedParse;
-      }),
-    programFileListing: (projectFile: string) =>
-      Effect.gen(function* () {
-        const cachedListing =
-          programFilesByProject.get(projectFile) ??
-          (yield* Effect.cached(listedWithTheRunServices(projectFile)));
-        programFilesByProject.set(projectFile, cachedListing);
-        return yield* cachedListing;
-      }),
-  };
-});
-
-class TypeScriptProjectListings extends Context.Service<
-  TypeScriptProjectListings,
-  Effect.Success<typeof makeTypeScriptProjectListings>
->()("@sshkeda/check/TypeScriptProjectListings") {}
-
-export const TypeScriptProjectListingsLive = Layer.effect(
-  TypeScriptProjectListings,
-  makeTypeScriptProjectListings,
-);
-
-const compilerOptionsAndInputs = (configFile: string) =>
-  TypeScriptProjectListings.use((listings) => listings.compilerOptionsAndInputs(configFile));
-
-export const effectiveCompilerOptions = (configFile: string) =>
-  compilerOptionsAndInputs(configFile).pipe(Effect.map(({ effectiveOptions }) => effectiveOptions));
-
-export const compilesFiles = (configFile: string) =>
-  compilerOptionsAndInputs(configFile).pipe(Effect.map((parsed) => parsed.compilesFiles));
-
-const cachedProgramFileListing = (projectFile: string) =>
-  TypeScriptProjectListings.use((listings) => listings.programFileListing(projectFile));
+const programListing = (projectFile: string) =>
+  typeScriptProjectFor(projectFile).pipe(Effect.flatMap(({ listing }) => listing));
 
 export const programFiles = (projectFile: string) =>
-  cachedProgramFileListing(projectFile).pipe(Effect.map(({ packageFiles }) => packageFiles));
+  programListing(projectFile).pipe(Effect.map(({ files }) => files));
 
 export const packageSourceFilesOfEachProject = (projectFile: string) =>
-  cachedProgramFileListing(projectFile).pipe(
-    Effect.map((listing) => listing.packageSourceFilesOfEachProject),
-  );
+  programListing(projectFile).pipe(Effect.map(({ sources }) => sources));
 
-export const checkedSourceFiles = (projectFile: string) =>
+export const checkedSourceFilesAmong = (projectFile: string, tracked: readonly string[]) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
     const packageDirectory = path.dirname(projectFile);
-    const tracked = yield* existingPackageFiles(packageDirectory, ["."]);
     const listed = new Set([
       ...(yield* programFiles(projectFile)),
       ...tracked.filter((file) => isScript(file)),
@@ -481,7 +263,7 @@ export const valueSymbolAt = <Failure>(
   const isShorthandPropertyName =
     node !== undefined && isShorthandPropertyAssignment(node.parent) && node.parent.name === node;
   return isShorthandPropertyName
-    ? typeScriptRequest("resolve a shorthand property value", () =>
+    ? typeScriptRequest(checker, "resolve a shorthand property value", () =>
         checker.getShorthandAssignmentValueSymbol(node.parent),
       )
     : located;
@@ -514,11 +296,14 @@ export const projectSymbolsIn = (
         if (requests.length === 0) {
           return requests.map(() => NO_SYMBOL);
         }
-        const symbols = yield* typeScriptRequest("resolve same-file references", () =>
-          owner.checker.getSymbolAtPosition(
-            owner.sourceFile.fileName,
-            requests.map(({ start }) => start),
-          ),
+        const symbols = yield* typeScriptRequest(
+          owner.checker,
+          "resolve same-file references",
+          () =>
+            owner.checker.getSymbolAtPosition(
+              owner.sourceFile.fileName,
+              requests.map(({ start }) => start),
+            ),
         );
         const shorthandByNameEnd = new Map<number, ShorthandPropertyAssignment>();
         if (requests.some(({ shorthand }) => shorthand)) {
@@ -542,58 +327,6 @@ export const projectSymbolsIn = (
   };
 };
 
-const isFunctionAssignedToName = (node: Node) =>
-  (isArrowFunction(node) || isFunctionExpression(node)) &&
-  (isVariableDeclaration(node.parent) || isPropertyAssignment(node.parent));
-
-const signatureOwnerOf = (node: Node | undefined): Node | undefined => {
-  const isSignatureOrTypeLiteral =
-    node !== undefined &&
-    (isFunctionTypeNode(node) ||
-      isCallSignatureDeclaration(node) ||
-      isTypeLiteralNode(node) ||
-      isFunctionAssignedToName(node));
-  return isSignatureOrTypeLiteral ? signatureOwnerOf(node.parent) : node;
-};
-
-const isReturnedBySignature = (node: Node | undefined, member: Node): boolean =>
-  node !== undefined &&
-  node !== member &&
-  (isFunctionTypeNode(node) ||
-    isCallSignatureDeclaration(node) ||
-    isReturnedBySignature(node.parent, member));
-
-const declaredCallee = (declared: Node | undefined) => {
-  const member = signatureOwnerOf(declared);
-  const isCalleeDeclaration =
-    member !== undefined &&
-    (isMethodDeclaration(member) ||
-      isMethodSignatureDeclaration(member) ||
-      isPropertySignatureDeclaration(member) ||
-      isPropertyAssignment(member) ||
-      isFunctionDeclaration(member) ||
-      isVariableDeclaration(member));
-  const name = isCalleeDeclaration ? member.name : undefined;
-  if (member === undefined) {
-    return;
-  }
-  if (name === undefined) {
-    return;
-  }
-  if (!isIdentifier(name)) {
-    return;
-  }
-  const owner = member.parent;
-  const isNamedClassOrInterface =
-    (isClassDeclaration(owner) || isInterfaceDeclaration(owner)) && owner.name !== undefined;
-  return {
-    declaration: member,
-    name: name.text,
-    className: isNamedClassOrInterface ? owner.name.text : undefined,
-    returnedBySignature: isReturnedBySignature(declared?.parent, member),
-  };
-};
-
 export const packageCalleeOf = (
   checker: Checker,
   projectDirectory: string,
@@ -601,9 +334,7 @@ export const packageCalleeOf = (
   isWantedDeclarationFile: (file: string) => boolean,
 ) =>
   Effect.gen(function* () {
-    const signature = yield* typeScriptRequest("resolve a call signature", () =>
-      checker.getResolvedSignature(call),
-    );
+    const signature = yield* callSignatureAt(checker, call);
     const declaration = signature?.declaration;
     const file =
       declaration === undefined ? undefined : packageFileOf(projectDirectory, declaration.path);
@@ -616,30 +347,33 @@ export const packageCalleeOf = (
     if (!isWantedDeclarationFile(file)) {
       return;
     }
-    const declared = yield* typeScriptRequest("read a call's declaration", () =>
-      declaration.resolve(),
-    );
-    const named = declaredCallee(declared);
+    const named = yield* callDeclarationAt(checker, declaration);
     return named === undefined ? undefined : { call, file, ...named };
   });
 
 const isAnyPackageFile = () => true;
 
-const listPackageCalleesIn = (
+export const packageCalleesAmong = (
   checker: Checker,
   projectDirectory: string,
-  sourceFile: SourceFile,
+  calls: readonly CallExpression[],
+  isWantedDeclarationFile: (file: string) => boolean,
 ) => {
   const calleeOf = (call: CallExpression) =>
-    packageCalleeOf(checker, projectDirectory, call, isAnyPackageFile).pipe(
+    packageCalleeOf(checker, projectDirectory, call, isWantedDeclarationFile).pipe(
       Effect.map((callee) => (callee === undefined ? [] : [callee])),
     );
   return Effect.suspend(() =>
-    Effect.forEach(callsIn(sourceFile), calleeOf, {
+    Effect.forEach(calls, calleeOf, {
       concurrency: CONCURRENT_TYPESCRIPT_REQUESTS,
     }),
   ).pipe(Effect.map((callees) => callees.flat()));
 };
+
+const listPackageCalleesIn = (checker: Checker, projectDirectory: string, sourceFile: SourceFile) =>
+  Effect.suspend(() =>
+    packageCalleesAmong(checker, projectDirectory, callsIn(sourceFile), isAnyPackageFile),
+  );
 
 const PACKAGE_CALLEES_BY_FILE = new WeakMap<SourceFile, ReturnType<typeof listPackageCalleesIn>>();
 
@@ -649,51 +383,115 @@ export const packageCalleesIn = (
   sourceFile: SourceFile,
 ) =>
   Effect.gen(function* () {
-    const cachedCallees =
+    const listed =
       PACKAGE_CALLEES_BY_FILE.get(sourceFile) ??
       (yield* Effect.cached(listPackageCalleesIn(checker, projectDirectory, sourceFile)));
+    const cachedCallees = PACKAGE_CALLEES_BY_FILE.get(sourceFile) ?? listed;
     PACKAGE_CALLEES_BY_FILE.set(sourceFile, cachedCallees);
     return yield* cachedCallees;
   });
 
-export const openTypeScriptProjects = (
+const listedCompilingPrograms = (
+  { projectDirectory, projects }: Effect.Success<ReturnType<typeof compiledFilesOf>>,
+  files: readonly string[],
+  path: Path.Path,
+) =>
+  Effect.suspend(() => {
+    const wanted = new Set(
+      files
+        .filter((file) => !isDeclarationFile(file))
+        .map((file) => path.resolve(projectDirectory, file)),
+    );
+    const compiling = projects.map(({ fileNames, program, checker, sourceFileAt }) => ({
+      program,
+      checker,
+      sourceFileAt,
+      fileNames: [...fileNames].filter((file) => wanted.has(file)).toSorted(),
+    }));
+    const compiled = new Set(compiling.flatMap(({ fileNames }) => fileNames));
+    const firstUncompiled = [...wanted].find((file) => !compiled.has(file));
+    if (firstUncompiled !== undefined) {
+      return new TypeScriptApiFailed({
+        operation: "read a source file",
+        reason: `${path.relative(projectDirectory, firstUncompiled)} is in no project`,
+      });
+    }
+    return Effect.succeed(compiling);
+  });
+
+const firstClaims = <Program extends { readonly fileNames: readonly string[] }>(
+  compiling: readonly Program[],
+) => {
+  const claimed = new Set<string>();
+  return compiling.map((program) => {
+    const fileNames = program.fileNames.filter((file) => !claimed.has(file));
+    for (const file of fileNames) {
+      claimed.add(file);
+    }
+    return { ...program, fileNames };
+  });
+};
+
+const listedOwnedPrograms = (
+  compiled: Effect.Success<ReturnType<typeof compiledFilesOf>>,
+  files: readonly string[],
+  path: Path.Path,
+) => listedCompilingPrograms(compiled, files, path).pipe(Effect.map(firstClaims));
+
+export const openTypeScriptOverlay = (
   projectFile: string,
-  sourceTextOverrides: ReadonlyMap<string, string> = new Map(),
+  sourceTextOverrides: ReadonlyMap<string, string>,
 ) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
-    const projectDirectory = path.dirname(yield* absolutePathOf(projectFile));
-    const configFiles = yield* projectConfigFiles(projectFile);
-    const opened = yield* openedPrograms(configFiles, sourceTextOverrides);
-    const { packageFiles } = yield* compiledFilesOf(projectFile, Arrays.zip(configFiles, opened));
-    const projects = opened.map(({ program, checker }) => ({
-      program,
-      checker,
-      sourceFiles: new Array<{ readonly sourceFile: SourceFile; readonly displayName: string }>(),
-    }));
-    for (const displayName of packageFiles.filter((file) => !isDeclarationFile(file))) {
-      const fileName = path.resolve(projectDirectory, displayName);
-      const candidates = yield* Effect.forEach(projects, (project) =>
-        typeScriptRequest("read a source file", () => project.program.getSourceFile(fileName)).pipe(
-          Effect.map((sourceFile) => ({ project, sourceFile })),
-        ),
-      );
-      const owned = candidates.find(
-        ({ sourceFile }) => sourceFile !== undefined && !sourceFile.isDeclarationFile,
-      );
-      if (owned?.sourceFile === undefined) {
-        return yield* new TypeScriptApiFailed({
-          operation: "read a source file",
-          reason: `${displayName} is in no project`,
-        });
-      }
-      owned.project.sourceFiles.push({ sourceFile: owned.sourceFile, displayName });
-    }
-    const owned = new Set(yield* ownedFilesAmong(projectDirectory, packageFiles));
-    return projects.map(({ program, checker, sourceFiles }) => ({
-      program,
-      checker,
-      allSourceFiles: sourceFiles,
-      sourceFiles: sourceFiles.filter(({ displayName }) => owned.has(displayName)),
-    }));
+    const baseline = yield* typeScriptProjectFor(projectFile);
+    const configFiles = yield* baseline.configFiles;
+    const api = yield* openedApi(sourceTextOverrides);
+    const compiled = yield* compiledFilesOf(projectFile, configFiles, api);
+    const files = yield* baseline.ownedFilesAmong(compiled.projectDirectory, compiled.packageFiles);
+    return yield* listedCompilingPrograms(compiled, files, path);
   });
+
+export const openTypeScriptCompilingPrograms = (projectFile: string) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const project = yield* typeScriptProjectFor(projectFile);
+    const compiled = yield* project.compiled;
+    const files = yield* project.ownedFilesAmong(compiled.projectDirectory, compiled.packageFiles);
+    return yield* listedCompilingPrograms(compiled, files, path);
+  });
+
+export const openTypeScriptProjectFiles = (projectFile: string) =>
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const project = yield* typeScriptProjectFor(projectFile);
+    const compiled = yield* project.compiled;
+    const { projectDirectory, packageFiles } = compiled;
+    const files = yield* project.ownedFilesAmong(projectDirectory, packageFiles);
+    const listed = yield* listedOwnedPrograms(compiled, files, path);
+    const projects = listed.map(({ checker, sourceFileAt, fileNames }) => ({
+      checker,
+      sourceFiles: fileNames.map((fileName) => {
+        const displayName = path.relative(projectDirectory, fileName);
+        const readSourceFile = sourceFileAt(fileName).pipe(
+          Effect.flatMap((sourceFile) => {
+            const isProjectSource = sourceFile !== undefined && !sourceFile.isDeclarationFile;
+            return isProjectSource
+              ? Effect.succeed(sourceFile)
+              : new TypeScriptApiFailed({
+                  operation: "read a source file",
+                  reason: `${displayName} is in no project`,
+                });
+          }),
+        );
+        return { displayName, readSourceFile };
+      }),
+    }));
+    return { files, projects };
+  });
+
+export const openTypeScriptProjects = (projectFile: string) =>
+  typeScriptProjectFor(projectFile).pipe(
+    Effect.flatMap(({ ownedProjects }) => ownedProjects),
+    Effect.flatMap(({ projects }) => projects),
+  );

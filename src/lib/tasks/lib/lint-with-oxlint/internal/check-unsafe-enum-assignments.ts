@@ -1,10 +1,13 @@
-import { Array as Arrays, Effect, FileSystem, Path, Schema, Stream } from "effect";
-import type { PlatformError } from "effect";
-import { ChildProcess } from "effect/process";
+import { Array as Arrays, Effect, FileSystem, Path, Schema } from "effect";
 
-import { printableError } from "../../../../../shared/format-reported-failures.ts";
+import {
+  printableError,
+  printableErrorWith,
+} from "../../../../../shared/format-reported-failures.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import { encodeJson } from "../../../shared/encode-compact-json.ts";
 import {
+  couldNotRun,
   failQuietly,
   quietToolFailure,
   quietViolations,
@@ -14,22 +17,28 @@ import {
   ToolReportedViolations,
   ToolStoppedBySignal,
 } from "../../../shared/project-config-and-tool-errors.ts";
+import { runToolForItsOutputBytes } from "../../../shared/run-tools-and-decode-their-reports.ts";
 import { tsgolintExecutable } from "./find-tsgolint-executable.ts";
-import { EnumLintFailed, tsgolintRuleMessages } from "./read-tsgolint-rule-messages.ts";
+import { tsgolintRuleMessages } from "./read-tsgolint-rule-messages.ts";
+
+const { name: RULE_NAME, outputTag, EnumLintFailed } = RULE_REGISTRY.enumAssignments;
 
 const TSGOLINT = "tsgolint";
 const HEADLESS_ARGUMENTS = ["headless"] as const;
-const RULE_NAME = "no-unsafe-enum-assignment";
 const PAYLOAD_VERSION = 2;
-const STOPPING_SIGNAL = /signal:? '?(?<signal>SIG[A-Z0-9]+)/u;
 
-const failureNamingTheSignal = (command: string, failure: PlatformError.PlatformError) => {
-  const described = `${failure.message}\n${String(failure.cause)}`;
-  const signal = STOPPING_SIGNAL.exec(described)?.groups?.["signal"];
-  return signal === undefined
-    ? failure
-    : new ToolStoppedBySignal({ program: TSGOLINT, command, signal });
-};
+const signalFailureWithoutTheProtocolOutput = (stopped: ToolStoppedBySignal) =>
+  failQuietly(TSGOLINT, stopped, [
+    printableErrorWith(printableError(stopped), {
+      message: new ToolStoppedBySignal({
+        program: stopped.program,
+        command: stopped.command,
+        signal: stopped.signal,
+        standardOutput: "",
+        standardError: stopped.standardError,
+      }).message,
+    }),
+  ]);
 
 const decodedRuleMessages = (output: Buffer) =>
   Effect.try({
@@ -65,7 +74,7 @@ const unsafeEnumViolationsIn = (
           const lines = preceding.split("\n");
           const column = (lines.at(-1)?.length ?? 0) + 1;
           return {
-            tag: `typescript(${RULE_NAME})`,
+            tag: outputTag,
             location: `${path.relative(directory, filename)}:${lines.length}:${column}`,
             message: report.message.description,
           };
@@ -74,37 +83,27 @@ const unsafeEnumViolationsIn = (
   });
 
 const ranTsgolint = (binary: string, directory: string, files: readonly string[]) =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const command = [binary, ...HEADLESS_ARGUMENTS].join(" ");
-      const input = yield* encodeJson({
-        version: PAYLOAD_VERSION,
-        configs: [
-          {
-            file_paths: files.map((file) => path.resolve(directory, file)),
-            rules: [{ name: RULE_NAME }],
-          },
-        ],
-      });
-      const child = yield* ChildProcess.make(binary, HEADLESS_ARGUMENTS, {
-        extendEnv: true,
-        stdin: Stream.make(Buffer.from(input)),
-        stderr: "pipe",
-      });
-      const [chunks, standardError, code] = yield* Effect.all(
-        [
-          Stream.runCollect(child.stdout),
-          Stream.mkString(Stream.decodeText(child.stderr)),
-          child.exitCode.pipe(
-            Effect.mapError((failure) => failureNamingTheSignal(command, failure)),
-          ),
-        ],
-        { concurrency: "unbounded" },
-      );
-      return { command, code, output: Buffer.concat(chunks), standardError: standardError.trim() };
-    }),
-  );
+  Effect.gen(function* () {
+    const path = yield* Path.Path;
+    const input = yield* encodeJson({
+      version: PAYLOAD_VERSION,
+      configs: [
+        {
+          file_paths: files.map((file) => path.resolve(directory, file)),
+          rules: [{ name: RULE_NAME }],
+        },
+      ],
+    });
+    const ran = yield* runToolForItsOutputBytes(TSGOLINT, binary, HEADLESS_ARGUMENTS, {
+      standardInput: Buffer.from(input),
+    });
+    return {
+      command: ran.command,
+      code: ran.code,
+      output: ran.standardOutput,
+      standardError: ran.standardError.trim(),
+    };
+  });
 
 export const checkUnsafeEnumAssignmentsWith = (
   binary: string,
@@ -116,7 +115,14 @@ export const checkUnsafeEnumAssignmentsWith = (
       binary,
       directory,
       files,
-    ).pipe(quietViolations(TSGOLINT));
+    ).pipe(
+      Effect.catchTags({
+        ToolStoppedBySignal: signalFailureWithoutTheProtocolOutput,
+        ToolNotStarted: (notStarted) => couldNotRun(TSGOLINT, notStarted),
+        PlatformError: (platformFailure) => couldNotRun(TSGOLINT, platformFailure),
+        SchemaError: (schemaFailure) => couldNotRun(TSGOLINT, schemaFailure),
+      }),
+    );
     if (code !== 0) {
       return yield* Effect.fail(
         new ToolExited({

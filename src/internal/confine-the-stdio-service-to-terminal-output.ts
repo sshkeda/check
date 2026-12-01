@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   effectOperation,
   importedExpression,
@@ -11,14 +12,6 @@ import {
   propertyKeyName,
   rootOf,
 } from "./resolve-what-an-expression-imports.ts";
-
-const MEMBERS_THAT_WRITE_NOTHING = new Set([
-  "args",
-  "stdin",
-  "stdinIsTerminal",
-  "stdoutIsTerminal",
-  "stderrIsTerminal",
-]);
 
 const SERVICE_USE = "use";
 
@@ -32,9 +25,8 @@ const isStdioTag = (node: ESTree.Node, sourceCode: SourceCode) => {
   }
   const imported = importedExpression(node, sourceCode);
   const path = imported?.members.join(".");
-  return (
-    (imported?.module === "effect" && path === "Stdio.Stdio") ||
-    (imported?.module === "effect/Stdio" && path === "Stdio")
+  return RULE_REGISTRY.stdio.service.imports.some(
+    (entry) => entry.module === imported?.module && entry.path === path,
   );
 };
 
@@ -42,13 +34,13 @@ const readsOnlyMembersThatWriteNothing = (node: ESTree.Node) => {
   const { parent } = node;
   const isReadOfAMember = parent?.type === "MemberExpression" && parent.object === node;
   const member = isReadOfAMember ? memberName(parent) : undefined;
-  return member !== undefined && MEMBERS_THAT_WRITE_NOTHING.has(member);
+  return member !== undefined && RULE_REGISTRY.stdio.service.nonWritingMembers.has(member);
 };
 
 const patternReadsOnlyMembersThatWriteNothing = (properties: readonly ESTree.Node[]) =>
   properties.every((property) => {
     const key = propertyKeyName(property);
-    return key !== undefined && MEMBERS_THAT_WRITE_NOTHING.has(key);
+    return key !== undefined && RULE_REGISTRY.stdio.service.nonWritingMembers.has(key);
   });
 
 const bindingReadsOnlyMembersThatWriteNothing = (
@@ -141,13 +133,7 @@ const tagUseWritesNothing = (tag: ESTree.Node, sourceCode: SourceCode) => {
 };
 
 export const noStdioService = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      stdioService:
-        "{{usage}} is used for more than reading stdin, args or whether a stream is a terminal",
-    },
-  },
+  meta: RULE_REGISTRY.stdio.service.meta,
   create(context) {
     const { sourceCode } = context;
     const check = (node: ESTree.Node) => {

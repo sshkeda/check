@@ -1,13 +1,8 @@
 import { Effect, Schema } from "effect";
 
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
 import { distinctPrintedErrors } from "../../../shared/check-each-nested-package.ts";
 import { decodedReport } from "../../../shared/run-tools-and-decode-their-reports.ts";
-
-const PROJECT_WIDE_DIAGNOSTICS: ReadonlySet<string> = new Set(["duplicatePackage"]);
-
-const UPSTREAM_MESSAGE_REWRITES: ReadonlyMap<string, string> = new Map([
-  ["effect(schemaNumber)", "Schema.Number accepts NaN, Infinity and -Infinity"],
-]);
 
 const EFFECT_VIOLATIONS_REPORT = Schema.fromJsonString(
   Schema.Struct({
@@ -29,14 +24,7 @@ export const effectViolationsReport = (program: string, standardOutput: string) 
     : decodedReport(program, Schema.decodeEffect(EFFECT_VIOLATIONS_REPORT), standardOutput).pipe(
         Effect.map((report) => ({
           violations: distinctPrintedErrors(
-            report.diagnostics.map((reported) => {
-              const tag = `effect(${reported.name})`;
-              const message = UPSTREAM_MESSAGE_REWRITES.get(tag) ?? reported.message;
-              const location = `${reported.file}:${reported.line}:${reported.column}`;
-              return PROJECT_WIDE_DIAGNOSTICS.has(reported.name)
-                ? { tag, message }
-                : { tag, location, message };
-            }),
+            report.diagnostics.map(RULE_REGISTRY.effectDiagnostics.printedDiagnostic),
           ),
           notes: [],
         })),

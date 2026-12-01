@@ -1,7 +1,9 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { stepsAppliedTo } from "./follow-the-steps-applied-to-an-effect.ts";
+import { rememberForeignPipeCalls } from "./read-typed-lint-evidence.ts";
 import {
   constantValue,
   effectOperation,
@@ -14,15 +16,13 @@ import {
   unwrappedExpression,
 } from "./resolve-what-an-expression-imports.ts";
 
-const EXISTS = "exists";
-
-const PLATFORM_ERROR = "PlatformError";
-
-const OPERATIONS_THAT_KEEP_THE_FAILURES = new Set(["map", "as"]);
-
-const SUCCEEDING_OPERATIONS = new Set(["succeed", "succeedSome"]);
-
-const SUCCEEDING_VALUES = new Set(["void", "succeedNone"]);
+const {
+  EXISTS,
+  PLATFORM_ERROR,
+  OPERATIONS_THAT_KEEP_THE_FAILURES,
+  SUCCEEDING_OPERATIONS,
+  SUCCEEDING_VALUES,
+} = RULE_REGISTRY.existsRecovery.patterns;
 
 const isFileSystemTag = (node: ESTree.Node, sourceCode: SourceCode) => {
   const imported = importedExpression(node, sourceCode);
@@ -154,16 +154,17 @@ const handlerSwallows = (callArguments: readonly ESTree.Node[], sourceCode: Sour
 
 const alwaysSwallows = () => true;
 
-const RECOVERIES = new Map([
-  ["catchTag", { arity: 2, swallows: catchTagSwallows }],
-  ["catchTags", { arity: 1, swallows: catchTagsSwallows }],
-  ["catch", { arity: 1, swallows: handlerSwallows }],
-  ["catchEager", { arity: 1, swallows: handlerSwallows }],
-  ["catchCause", { arity: 1, swallows: handlerSwallows }],
-  ["orElse", { arity: 1, swallows: handlerSwallows }],
-  ["orElseSucceed", { arity: 1, swallows: alwaysSwallows }],
-  ["option", { arity: 0, swallows: alwaysSwallows }],
-]);
+const recoveryHandlers = {
+  tag: catchTagSwallows,
+  tags: catchTagsSwallows,
+  success: handlerSwallows,
+  always: alwaysSwallows,
+};
+
+const RECOVERIES = new Map<
+  string,
+  { readonly arity: number; readonly handler: keyof typeof recoveryHandlers }
+>(Object.entries(RULE_REGISTRY.existsRecovery.recoveries));
 
 const swallowingRecovery = (
   operation: string | undefined,
@@ -176,7 +177,7 @@ const swallowingRecovery = (
     recovery !== undefined &&
     !isSpread &&
     callArguments.length >= recovery.arity &&
-    recovery.swallows(callArguments, sourceCode);
+    recoveryHandlers[recovery.handler](callArguments, sourceCode);
   return isSwallowing ? operation : undefined;
 };
 
@@ -209,15 +210,10 @@ const recoveryAmongSteps = (
 };
 
 export const noExistsRecovery = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      recovered:
-        "Effect.{{recovery}} turns a real failure of exists into an answer; exists already answers false for a missing path",
-    },
-  },
+  meta: RULE_REGISTRY.existsRecovery.meta,
   create(context) {
     const { sourceCode } = context;
+    rememberForeignPipeCalls(context);
     return {
       CallExpression(node) {
         if (!isFileSystemExists(node.callee, sourceCode)) {

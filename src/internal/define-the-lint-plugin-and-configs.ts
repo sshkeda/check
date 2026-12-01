@@ -1,31 +1,17 @@
-import { eslintCompatPlugin } from "@oxlint/plugins";
+import { defineRule, eslintCompatPlugin } from "@oxlint/plugins";
 import { Record } from "effect";
 
 import {
-  CONSOLE,
   everyBanOf,
-  IMPORT_META,
-  moduleSpecifiersOfGlobalObject,
-  PERMISSION_BAN_NAMES,
-  PERMISSION_BANS,
-} from "../shared/bans-each-permission-lifts.ts";
-import {
-  EFFECT_OPERATION_RULES,
-  GLOBAL_RULES,
-  NODE_BUILTIN_RULES,
-} from "../shared/lint-rule-messages-and-patterns.ts";
-import {
-  grantPermissions,
-  permissionBanRuleId,
-  FAILURES_AS_RESULTS_RULE,
-  FIXED_FALLBACKS_RULE,
-  NODE_CONSOLE_RULE,
-  STDIO_SERVICE_RULE,
-  TEST_TIMEOUTS_RULE,
-  TYPE_PREDICATES_RULE,
-  UNUSED_CODE_GRANTS_RULE,
-} from "../shared/record-and-grant-permissions-by-path.ts";
+  restrictedOxlintOptions,
+  projectCheckPluginRules,
+  RULE_REGISTRY,
+} from "../lib/rule-registry/index.ts";
+import { CONSOLE, IMPORT_META } from "../shared/bans-each-permission-lifts.ts";
+import { grantPermissions } from "../shared/record-and-grant-permissions-by-path.ts";
 import { noAbbreviations } from "./ban-abbreviated-words-in-declared-names.ts";
+import { noLoneBlocks } from "./ban-blocks-that-scope-no-declaration.ts";
+import { noDependencyMemberBypass } from "./ban-bypassing-dependency-members.ts";
 import { noUncalledMembers } from "./ban-checked-members-outside-calls.ts";
 import { noComments } from "./ban-comments.ts";
 import { noManualTag, noTagBranching } from "./ban-comparing-or-switching-on-tag.ts";
@@ -44,11 +30,9 @@ import { noNamespaceAliases } from "./ban-namespaces-used-without-a-member.ts";
 import { nodeBuiltinRule } from "./ban-node-builtins-that-effect-replaces.ts";
 import { noUncheckedParsing } from "./ban-parsing-outside-data-without-a-schema.ts";
 import { noPromiseCombinators } from "./ban-promise-combinators.ts";
+import { noRawProcessSignals } from "./ban-raw-process-signals.ts";
 import { noReExports } from "./ban-re-exports.ts";
-import {
-  CLOCK_PROPERTIES,
-  noClockReadsAndSleeps,
-} from "./ban-reading-the-clock-and-sleeping-outside-effect.ts";
+import { noClockReadsAndSleeps } from "./ban-reading-the-clock-and-sleeping-outside-effect.ts";
 import { noExistsRecovery } from "./ban-recovering-file-system-exists.ts";
 import { noRetiredWords } from "./ban-retired-words-in-names.ts";
 import { noInstantRetries } from "./ban-retries-without-a-wait.ts";
@@ -64,7 +48,10 @@ import { permissionBanRule } from "./ban-what-a-file-is-not-granted.ts";
 import { noWhile } from "./ban-while-do-while-and-for-loops.ts";
 import { noNativePrototypeWrites } from "./ban-writes-to-native-prototypes.ts";
 import { noSharedHolders } from "./ban-writing-captured-objects-inside-effect-callbacks.ts";
-import { noNodeConsole } from "./confine-node-console-to-its-console-export.ts";
+import {
+  consoleMembersNoConsoleReports,
+  noNodeConsole,
+} from "./confine-node-console-to-its-console-export.ts";
 import {
   noServiceDeclarations,
   noUnusedServiceGrants,
@@ -76,291 +63,119 @@ import {
 } from "./keep-assertions-in-the-test-home-and-ban-test-runners.ts";
 import { noTestingHelpers } from "./keep-effect-testing-helpers-in-test-files.ts";
 import { bansByKind } from "./match-banned-modules-and-globals.ts";
-import { noUnusedCodeGrants } from "./report-code-grants-nothing-uses.ts";
+import { requireTypedLintEvidence } from "./read-typed-lint-evidence.ts";
+import { unusedCodeGrantRule } from "./report-code-grants-nothing-uses.ts";
+import { noEditsDuringCheck } from "./report-files-edited-during-check.ts";
 import { noUnnamedCompoundConditions } from "./require-a-named-const-for-compound-conditions.ts";
 import { noLooseLiteralConstants } from "./require-capital-snake-case-and-as-const-on-literal-constants.ts";
 import { noMismatchedServiceKeys } from "./require-service-keys-to-end-with-their-class-name.ts";
 import { noUnsortedTypeConstituents } from "./sort-type-constituents.ts";
 
-const NAME_BASED_RESTRICTED_PROPERTIES = [
-  { object: "Reflect", property: "get" },
-  { object: "Reflect", property: "apply" },
-  { object: "JSON", property: "parse" },
-  { object: "JSON", property: "stringify" },
-  { object: "Date", property: "now" },
-  { object: "Bun", property: "sleep" },
-  { object: "Bun", property: "file" },
-  { object: "Bun", property: "write" },
-  { object: "Bun", property: "serve" },
-  { object: "process", property: "exitCode" },
-  { object: "process", property: "getBuiltinModule" },
-  { object: "mock", property: "module" },
-] as const;
+export const { RESTRICTED_IMPORT_PATHS, RESTRICTED_PROPERTIES, RESTRICTED_TYPES } =
+  restrictedOxlintOptions();
 
-export const RESTRICTED_PROPERTIES = [
-  ...NAME_BASED_RESTRICTED_PROPERTIES,
-  ...CLOCK_PROPERTIES,
-] as const;
-
-export const RESTRICTED_IMPORT_PATHS = RESTRICTED_PROPERTIES.flatMap(({ object, property }) =>
-  moduleSpecifiersOfGlobalObject(object).map((name) => ({
-    name,
-    importNames: [property],
-    allowTypeImports: true,
-  })),
-);
-
-const GLOBALS_WHOSE_MEMBERS_OTHER_RULES_BAN = ["Atomics", "Intl", "Number"] as const;
-
-const GLOBALS_WHOSE_MEMBERS_PERMISSIONS_BAN = Object.values(PERMISSION_BANS)
+const GLOBALS_WHOSE_MEMBERS_PERMISSIONS_BAN = Object.values(RULE_REGISTRY.permissionBans)
   .flatMap((entry) => bansByKind(everyBanOf(entry)).globalMembers)
   .map(({ globalObject }) => globalObject)
   .filter((globalObject) => globalObject !== IMPORT_META);
 
-const TABLE_RULES = {
-  ...Record.map(EFFECT_OPERATION_RULES, (_rule, name) => effectOperationRule(name)),
-  ...Record.map(NODE_BUILTIN_RULES, (_rule, name) => nodeBuiltinRule(name)),
-  ...Record.map(GLOBAL_RULES, (_rule, name) => globalRule(name)),
-};
-
-const NAMED_RULES = {
-  "no-unsorted-type-constituents": noUnsortedTypeConstituents,
-  "no-error-instanceof": noErrorInstanceof,
-  "no-abbreviations": noAbbreviations,
-  "no-retired-words": noRetiredWords,
-  "no-vague-file-names": noVagueFileNames,
-  "no-index-logic": noIndexLogic,
-  "no-vague-error-names": noVagueErrorNames,
-  "no-plain-error-failures": noPlainErrorFailures,
-  "no-comments": noComments,
-  "no-manual-tag": noManualTag,
-  "no-tag-branching": noTagBranching,
-  "no-mismatched-service-keys": noMismatchedServiceKeys,
-  "no-clock-reads-and-sleeps": noClockReadsAndSleeps,
-  "no-unchecked-parsing": noUncheckedParsing,
-  "no-schedules": noSchedules,
-  "no-instant-retries": noInstantRetries,
-  "no-service-declarations": noServiceDeclarations,
-  "no-unused-service-grants": noUnusedServiceGrants,
-  [UNUSED_CODE_GRANTS_RULE]: noUnusedCodeGrants,
-  "no-glob-scan": noGlobScan,
-  "no-unknown-boundaries": noUnknownBoundaries,
-  "no-native-prototype-writes": noNativePrototypeWrites,
-  "no-promise-combinators": noPromiseCombinators,
-  "no-loose-literal-constants": noLooseLiteralConstants,
-  "no-type-declarations": noTypeDeclarations,
-  "no-declared-values": noDeclaredValues,
-  [TYPE_PREDICATES_RULE]: noTypePredicates,
-  [STDIO_SERVICE_RULE]: noStdioService,
-  [NODE_CONSOLE_RULE]: noNodeConsole,
-  [FAILURES_AS_RESULTS_RULE]: noFailuresAsResults,
-  "no-overloads": noOverloads,
-  "no-re-exports": noReExports,
-  "no-testing-helpers": noTestingHelpers,
-  "no-assertions": noAssertions,
-  "no-test-runners": noTestRunners,
-  "no-unnamed-compound-conditions": noUnnamedCompoundConditions,
-  "no-let": noLet,
-  "no-mutable-ref": noMutableRef,
-  "no-while": noWhile,
-  "no-shared-holders": noSharedHolders,
-  "no-uncalled-members": noUncalledMembers,
-  "no-unnamed-fallbacks": noUnnamedFallbacks,
-  "no-exists-recovery": noExistsRecovery,
-  [FIXED_FALLBACKS_RULE]: noFixedFallbacks,
-  "no-namespace-aliases": noNamespaceAliases(
-    new Set([
-      ...RESTRICTED_PROPERTIES.map(({ object }) => object),
-      ...GLOBALS_WHOSE_MEMBERS_PERMISSIONS_BAN,
-      ...GLOBALS_WHOSE_MEMBERS_OTHER_RULES_BAN,
-      CONSOLE,
-    ]),
+const { rules, severities } = projectCheckPluginRules((ruleById) => [
+  [RULE_REGISTRY.editsDuringCheck, noEditsDuringCheck],
+  [RULE_REGISTRY.typeConstituents, noUnsortedTypeConstituents],
+  [RULE_REGISTRY.errorInstanceof, noErrorInstanceof],
+  [RULE_REGISTRY.abbreviations, noAbbreviations],
+  [RULE_REGISTRY.retiredWords, noRetiredWords],
+  [RULE_REGISTRY.vagueFileNames, noVagueFileNames],
+  [RULE_REGISTRY.indexLogic, noIndexLogic],
+  [RULE_REGISTRY.vagueErrorNames, noVagueErrorNames],
+  [RULE_REGISTRY.plainErrorFailures, noPlainErrorFailures],
+  [RULE_REGISTRY.comments, noComments],
+  [RULE_REGISTRY.manualTag, noManualTag],
+  [RULE_REGISTRY.tagBranching, noTagBranching],
+  [RULE_REGISTRY.mismatchedServiceKeys, noMismatchedServiceKeys],
+  [RULE_REGISTRY.clock, noClockReadsAndSleeps],
+  [RULE_REGISTRY.uncheckedParsing, noUncheckedParsing],
+  [RULE_REGISTRY.schedules, noSchedules],
+  [RULE_REGISTRY.instantRetries, noInstantRetries],
+  [RULE_REGISTRY.serviceRules.declarations, noServiceDeclarations],
+  [RULE_REGISTRY.serviceRules.unusedGrants, noUnusedServiceGrants],
+  [
+    RULE_REGISTRY.unusedCodeGrants,
+    unusedCodeGrantRule((id) =>
+      id === RULE_REGISTRY.globalConsole.id ? consoleMembersNoConsoleReports : ruleById(id),
+    ),
+  ],
+  [RULE_REGISTRY.globScan, noGlobScan],
+  [RULE_REGISTRY.unknownBoundaries, noUnknownBoundaries],
+  [RULE_REGISTRY.nativePrototypeWrites, noNativePrototypeWrites],
+  [RULE_REGISTRY.dependencyMembers, noDependencyMemberBypass],
+  [RULE_REGISTRY.rawProcessSignals, noRawProcessSignals],
+  [RULE_REGISTRY.promiseCombinators, noPromiseCombinators],
+  [RULE_REGISTRY.literalConstants, noLooseLiteralConstants],
+  [RULE_REGISTRY.typeDeclarations, noTypeDeclarations],
+  [RULE_REGISTRY.declaredValues, noDeclaredValues],
+  [RULE_REGISTRY.typePredicates, noTypePredicates],
+  [RULE_REGISTRY.stdio.service, noStdioService],
+  [RULE_REGISTRY.nodeConsole, noNodeConsole],
+  [RULE_REGISTRY.failuresAsResults, noFailuresAsResults],
+  [RULE_REGISTRY.overloads, noOverloads],
+  [RULE_REGISTRY.reExports, noReExports],
+  [RULE_REGISTRY.testingHelpers, noTestingHelpers],
+  [RULE_REGISTRY.assertions, noAssertions],
+  [RULE_REGISTRY.testRunners, noTestRunners],
+  [RULE_REGISTRY.compoundConditions, noUnnamedCompoundConditions],
+  [RULE_REGISTRY.letBindings, noLet],
+  [RULE_REGISTRY.mutableRef, noMutableRef],
+  [RULE_REGISTRY.loops, noWhile],
+  [RULE_REGISTRY.loneBlocks, noLoneBlocks],
+  [RULE_REGISTRY.sharedHolders, noSharedHolders],
+  [RULE_REGISTRY.uncalledMembers, noUncalledMembers],
+  [RULE_REGISTRY.unnamedFallbacks, noUnnamedFallbacks],
+  [RULE_REGISTRY.existsRecovery, noExistsRecovery],
+  [RULE_REGISTRY.fixedFallbacks, noFixedFallbacks],
+  [
+    RULE_REGISTRY.namespaceAliases,
+    noNamespaceAliases(
+      new Set([
+        ...RESTRICTED_PROPERTIES.map(({ object }) => object),
+        ...GLOBALS_WHOSE_MEMBERS_PERMISSIONS_BAN,
+        ...RULE_REGISTRY.uncalledMembers.globalMembers.keys(),
+        CONSOLE,
+      ]),
+    ),
+  ],
+  ...Object.values(RULE_REGISTRY.effectOperations).map(
+    (entry) => [entry, effectOperationRule(entry)] as const,
   ),
-};
-
-const TEST_HOME_RULES = {
-  [TEST_TIMEOUTS_RULE]: noTestTimeouts,
-};
-
-const OWN_RULE_SEVERITIES = Object.fromEntries(
-  Object.keys({ ...NAMED_RULES, ...TABLE_RULES }).map(
-    (name) => [`sshkeda/${name}`, "error"] as const,
+  ...RULE_REGISTRY.nodeBuiltins.map((entry) => [entry, nodeBuiltinRule(entry)] as const),
+  ...RULE_REGISTRY.globals.map((entry) => [entry, globalRule(entry)] as const),
+  ...Record.toEntries(RULE_REGISTRY.permissionBans).map(
+    ([permission, entry]) => [entry, permissionBanRule(permission)] as const,
   ),
-);
+  [RULE_REGISTRY.testTimeouts, noTestTimeouts],
+]);
 
-const PERMISSION_BAN_RULES = Object.fromEntries(
-  PERMISSION_BAN_NAMES.map((permission) => [
-    PERMISSION_BANS[permission].ruleName,
-    permissionBanRule(permission),
-  ]),
-);
-
-const PERMISSION_BAN_RULE_SEVERITIES = Object.fromEntries(
-  PERMISSION_BAN_NAMES.map((permission) => [permissionBanRuleId(permission), "error"] as const),
-);
-
-export const RESTRICTED_TYPES = {
-  object: true,
-  "{}": true,
-  "Record<string, unknown>": true,
-  "Record<string, object>": true,
-  "Record<PropertyKey, unknown>": true,
-} as const;
+const noStandaloneRun = defineRule({
+  createOnce() {
+    requireTypedLintEvidence();
+    return {};
+  },
+});
 
 export default eslintCompatPlugin({
   meta: { name: "sshkeda" },
-  rules: {
-    ...NAMED_RULES,
-    ...TABLE_RULES,
-    ...PERMISSION_BAN_RULES,
-    ...TEST_HOME_RULES,
-  },
+  rules: { "no-standalone-run": noStandaloneRun, ...rules },
 });
 
 const baseConfig = {
   ignorePatterns: ["**/node_modules/**"],
   options: { typeAware: true, denyWarnings: true },
-  plugins: ["eslint", "typescript", "unicorn", "oxc", "node", "import"],
+  plugins: RULE_REGISTRY.oxlint.plugins,
   jsPlugins: [{ name: "sshkeda", specifier: import.meta.filename }],
-  categories: { correctness: "error", perf: "error" },
+  categories: RULE_REGISTRY.oxlint.categories,
   rules: Object.fromEntries([
-    ...Object.entries(OWN_RULE_SEVERITIES),
-    ...Object.entries(PERMISSION_BAN_RULE_SEVERITIES),
-    ...Object.entries({
-      "eslint/array-callback-return": "error",
-      "eslint/arrow-body-style": "error",
-      "eslint/class-methods-use-this": ["error", { ignoreOverrideMethods: true }],
-      "eslint/curly": ["error", "all"],
-      "eslint/eqeqeq": "error",
-      "eslint/func-style": "error",
-      "eslint/id-length": "error",
-      "eslint/no-console": "error",
-      "eslint/no-duplicate-imports": ["error", { allowSeparateTypeImports: true }],
-      "eslint/no-else-return": "error",
-      "eslint/no-empty": "error",
-      "eslint/no-empty-function": ["error", { allow: ["privateConstructors"] }],
-      "eslint/no-implicit-coercion": "error",
-      "eslint/no-lone-blocks": "error",
-      "eslint/no-lonely-if": "error",
-      "eslint/no-magic-numbers": ["error", { ignore: [0, 1, -1], ignoreTypeIndexes: true }],
-      "eslint/no-nested-ternary": "error",
-      "eslint/no-param-reassign": "error",
-      "eslint/no-regex-spaces": "error",
-      "eslint/no-shadow": "error",
-      "eslint/no-template-curly-in-string": "error",
-      "eslint/no-unneeded-ternary": "error",
-      "eslint/no-unused-private-class-members": "error",
-      "eslint/no-unused-vars": ["error", { ignoreRestSiblings: true }],
-      "eslint/no-use-before-define": "error",
-      "eslint/no-useless-computed-key": "error",
-      "eslint/no-useless-concat": "error",
-      "eslint/no-useless-constructor": "error",
-      "eslint/no-useless-return": "error",
-      "eslint/no-var": "error",
-      "eslint/no-void": ["error", { allowAsStatement: true }],
-      "eslint/object-shorthand": "error",
-      "eslint/prefer-const": "error",
-      "eslint/no-restricted-properties": ["error", ...NAME_BASED_RESTRICTED_PROPERTIES],
-      "eslint/no-restricted-imports": ["error", { paths: RESTRICTED_IMPORT_PATHS }],
-      "eslint/prefer-named-capture-group": "error",
-      "eslint/prefer-object-spread": "error",
-      "eslint/prefer-regex-literals": "error",
-      "eslint/prefer-template": "error",
-      "eslint/require-unicode-regexp": "error",
-      "typescript/array-type": "error",
-      "typescript/consistent-indexed-object-style": ["error", "record"],
-      "typescript/consistent-type-imports": "error",
-      "typescript/consistent-type-assertions": ["error", { assertionStyle: "never" }],
-      "typescript/dot-notation": "error",
-      "typescript/explicit-member-accessibility": "error",
-      "typescript/no-confusing-void-expression": "error",
-      "typescript/no-deprecated": "error",
-      "typescript/no-dynamic-delete": "error",
-      "typescript/no-empty-object-type": "error",
-      "typescript/no-explicit-any": "error",
-      "typescript/no-extraneous-class": "error",
-      "typescript/no-floating-promises": ["error", { ignoreVoid: false, checkThenables: true }],
-      "typescript/no-import-type-side-effects": "error",
-      "typescript/no-inferrable-types": "error",
-      "typescript/no-misused-promises": "error",
-      "typescript/no-non-null-assertion": "error",
-      "typescript/no-require-imports": "error",
-      "typescript/no-restricted-types": ["error", { types: RESTRICTED_TYPES }],
-      "typescript/no-unnecessary-boolean-literal-compare": "error",
-      "typescript/no-unnecessary-condition": "error",
-      "typescript/no-unnecessary-template-expression": "error",
-      "typescript/no-unnecessary-type-arguments": "error",
-      "typescript/no-unnecessary-type-constraint": "error",
-      "typescript/no-unnecessary-type-conversion": "error",
-      "typescript/no-unnecessary-type-parameters": "error",
-      "typescript/no-unsafe-argument": "error",
-      "typescript/no-unsafe-assignment": "error",
-      "typescript/no-unsafe-call": "error",
-      "typescript/no-unsafe-function-type": "error",
-      "typescript/no-unsafe-member-access": "error",
-      "typescript/no-unsafe-return": "error",
-      "typescript/only-throw-error": "error",
-      "typescript/parameter-properties": "error",
-      "typescript/prefer-find": "error",
-      "typescript/prefer-for-of": "error",
-      "typescript/prefer-includes": "error",
-      "typescript/prefer-nullish-coalescing": "error",
-      "typescript/prefer-optional-chain": "error",
-      "typescript/prefer-promise-reject-errors": "error",
-      "typescript/prefer-regexp-exec": "error",
-      "typescript/prefer-string-starts-ends-with": "error",
-      "typescript/strict-boolean-expressions": "error",
-      "typescript/strict-void-return": "error",
-      "typescript/switch-exhaustiveness-check": "error",
-      "typescript/use-unknown-in-catch-callback-variable": "error",
-      "unicorn/catch-error-name": "error",
-      "unicorn/consistent-existence-index-check": "error",
-      "unicorn/consistent-function-scoping": "error",
-      "unicorn/escape-case": "error",
-      "unicorn/explicit-length-check": "error",
-      "unicorn/filename-case": "error",
-      "unicorn/new-for-builtins": "error",
-      "unicorn/no-array-callback-reference": "error",
-      "unicorn/no-array-for-each": "error",
-      "unicorn/no-array-reduce": "error",
-      "unicorn/no-array-sort": "error",
-      "unicorn/no-hex-escape": "error",
-      "unicorn/no-immediate-mutation": "error",
-      "unicorn/no-instanceof-builtins": "error",
-      "unicorn/no-negated-condition": "error",
-      "unicorn/no-static-only-class": "error",
-      "unicorn/no-typeof-undefined": "error",
-      "unicorn/no-useless-undefined": "error",
-      "unicorn/numeric-separators-style": "error",
-      "unicorn/prefer-add-event-listener": "error",
-      "unicorn/prefer-array-index-of": "error",
-      "unicorn/prefer-array-some": "error",
-      "unicorn/prefer-at": "error",
-      "unicorn/prefer-code-point": "error",
-      "unicorn/prefer-logical-operator-over-ternary": "error",
-      "unicorn/prefer-negative-index": "error",
-      "unicorn/prefer-node-protocol": "error",
-      "unicorn/prefer-number-properties": "error",
-      "unicorn/prefer-single-call": "error",
-      "unicorn/prefer-spread": "error",
-      "unicorn/prefer-string-raw": "error",
-      "unicorn/prefer-string-replace-all": "error",
-      "unicorn/prefer-structured-clone": "error",
-      "unicorn/prefer-ternary": "error",
-      "unicorn/relative-url-style": "error",
-      "unicorn/switch-case-braces": "error",
-      "oxc/branches-sharing-code": "error",
-      "oxc/no-const-enum": "error",
-      "import/consistent-type-specifier-style": ["error", "prefer-top-level"],
-      "import/first": "error",
-      "import/newline-after-import": "error",
-      "import/no-anonymous-default-export": "error",
-      "import/no-cycle": "error",
-      "import/no-duplicates": "error",
-      "import/no-mutable-exports": "error",
-      "import/no-self-import": "error",
-      "import/no-unassigned-import": "error",
-    } as const),
+    ...Object.entries(severities),
+    ...Object.entries(RULE_REGISTRY.oxlint.nativeRules),
   ]),
 } as const;
 

@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import {
   GLOBAL_CONTAINERS,
   globalValueOf,
@@ -13,9 +14,7 @@ import {
   staticKeyName,
 } from "./resolve-what-an-expression-imports.ts";
 
-const PROMISE = "Promise";
-
-const COMBINATORS: ReadonlySet<string> = new Set(["all", "allSettled", "race", "any"]);
+const { PROMISE, COMBINATORS } = RULE_REGISTRY.promiseCombinators.patterns;
 
 const NO_OWN_STATICS: ReadonlySet<string> = new Set();
 
@@ -240,13 +239,7 @@ const nestedPattern = (property: ESTree.Node) => {
 };
 
 export const noPromiseCombinators = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      combinator: "Promise.{{member}} is used",
-      exported: "the Promise constructor is exported",
-    },
-  },
+  meta: RULE_REGISTRY.promiseCombinators.meta,
   create(context) {
     const { sourceCode } = context;
     const destructuredKeyName = (property: ESTree.Node) => {

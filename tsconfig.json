@@ -22,6 +22,7 @@
     "resolveJsonModule": true,
     "plugins": [{ "name": "@effect/language-service" }]
   },
+  "files": ["src/index.d.ts"],
   "include": [
     "src/**/*.ts",
     "scripts/**/*.ts",

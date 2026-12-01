@@ -1,12 +1,9 @@
 import { defineRule } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+
 export const noWhile = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      conditionLoop: "{{loop}} loops on a condition or counter that outside state must change",
-    },
-  },
+  meta: RULE_REGISTRY.loops.meta,
   create(context) {
     return {
       WhileStatement(node) {

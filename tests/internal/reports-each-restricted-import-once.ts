@@ -3,343 +3,510 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect } from "effect";
 
-import { RESTRICTED_IMPORT_PATHS } from "../../src/index.ts";
-import { EFFECT_TESTING_MODULES } from "../../src/internal/keep-effect-testing-helpers-in-test-files.ts";
-import { bansByKind } from "../../src/internal/match-banned-modules-and-globals.ts";
-import { oxlintReport } from "../../src/lib/tasks/lib/lint-with-oxlint/internal/read-oxlint-json-report.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
+import { checkOutput } from "../shared/check-output.ts";
+import { encodeFixtureJson, lintConfigSource } from "../shared/checked-project.ts";
 import {
-  equivalentModuleSpecifiers,
-  everyBanOf,
-  GRANTABLE_BAN_NAMES,
-  MODULE_PATTERN_WILDCARD,
-  PERMISSION_BANS,
-} from "../../src/shared/bans-each-permission-lifts.ts";
-import {
-  ASSERTION_MODULES,
-  BUN_TEST,
-  NODE_BUILTIN_RULES,
-  TEST_RUNNER_MODULES,
-} from "../../src/shared/lint-rule-messages-and-patterns.ts";
-import {
-  lintErrorsOfEachCase,
-  lintErrorsOfGrantedCases,
-} from "../shared/lint-errors-of-each-case.ts";
+  ALL_PERMISSIONS,
+  BANNED_MODULES,
+  NODE_BUILTINS,
+  RESTRICTED_MEMBERS,
+} from "../shared/restricted-import-samples.ts";
 
-const NODE_PATH = "sshkeda(no-node-path): importing node:path is banned";
-const REQUIRE_IMPORT =
-  'typescript(no-require-imports): Expected "import" statement instead of "require" call';
-const DYNAMIC_IMPORT = "sshkeda(no-dynamic-import): dynamic import() is banned";
-const UNASSIGNED_IMPORT = "import(no-unassigned-import): Imported module should be assigned";
-const IMPORT_TYPE_SIDE_EFFECTS =
-  "typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.";
-const runnerFromBunTest = (imported: string) =>
-  `sshkeda(no-test-runners): imports ${imported} from bun:test`;
-const RUNNER_MODULE_FROM_BUN_TEST = runnerFromBunTest("a test runner");
+const DYNAMIC_IMPORTS = ["importsDynamically"] as const;
+const SOURCE_IMPORTS = [
+  'import { join } from "node:path";\n\nexport const USED = [join];',
+  'import path = require("node:path");\n\nexport const USED = [path.join];',
+  'export import path = require("node:path");',
+  'export const load = () => import("node:path");',
+  'import {} from "node:path";',
+  'export { join } from "node:path";',
+  'export * from "node:path";',
+  'export const load = () => import("./local.ts");',
+  'import { file } from "bun";\n\nexport const USED = [file];',
+  'import type { file } from "bun";\n\nexport const read = (reader: typeof file) => reader;',
+  'import { expect } from "bun:test";\n\nexport const USED = [expect];',
+  'import assert from "node:assert/strict";\n\nexport const USED = [assert];',
+  'import { describe } from "bun:test";\n\nexport const USED = [describe];',
+  'import * as runner from "bun:test";\n\nexport const USED = [runner.describe];',
+  'export * from "bun:test";',
+  'import runner = require("bun:test");\n\nexport const USED = [runner.describe];',
+  'import "bun:test";',
+  'import {} from "bun:test";',
+  'import {} from "vitest";',
+  'import {} from "node:assert";',
+  'import "vitest/node";',
+] as const;
 
-const PREFER_NODE_PROTOCOL = "unicorn(prefer-node-protocol)";
+const TEST_IMPORTS = [
+  'import { expect } from "bun:test";\n\nexport const USED = [expect];',
+  'import assert from "node:assert/strict";\n\nexport const USED = [assert];',
+  'import { describe } from "bun:test";\n\nexport const USED = [describe];',
+  'import * as runner from "bun:test";\n\nexport const USED = [runner.describe];',
+  'import "bun:test";',
+  'import { join } from "node:path";\n\nexport const USED = [join];',
+  'export const load = () => import("node:assert");',
+] as const;
+
+const GRANTED_IMPORTS = [
+  'export const load = () => import("node:path");',
+  'export const load = () => import("node:child_process");',
+  'export const load = () => import("bun:sqlite");',
+  'export const load = () => import("node:fs/promises");',
+  'export const load = () => import("./local.ts");',
+  "export const load = (name: string) => import(name);",
+] as const;
+
+const RE_EXPORTS = [
+  'export * from "node:path";',
+  'export type * from "bun:test";',
+  'export * as namespace from "effect/testing";',
+  'export { spawn } from "node:child_process";',
+  'export type { expect } from "bun:test";',
+  'export { mock } from "effect/Layer";',
+] as const;
+
+const literalImports = NODE_BUILTINS.map(
+  (module) => `export const load = () => import("${module}");`,
+);
+
+const emptyImports = BANNED_MODULES.map((module) => `import {} from "${module}";`);
+
+const restrictedMembers = RESTRICTED_MEMBERS.flatMap(([module, ...members]) =>
+  members.flatMap((member) => [
+    `import { ${member} } from "${module}";\n\nexport const USED = [${member}];`,
+    `import { ${member} as alias } from "${module}";\n\nexport const USED = [alias];`,
+    ...(module === "bun:process"
+      ? []
+      : [
+          `import type { ${member} } from "${module}";\n\nexport const read = (reader: typeof ${member}) => reader;`,
+        ]),
+  ]),
+);
+
+const IMPORT_CASES = [
+  ["src/source", SOURCE_IMPORTS, []],
+  ["tests/shared/test", TEST_IMPORTS, []],
+  ["src/granted", GRANTED_IMPORTS, DYNAMIC_IMPORTS],
+  ["src/dynamic/default", literalImports, []],
+  ["src/dynamic/granted", literalImports, DYNAMIC_IMPORTS],
+  ["src/dynamic/all", literalImports, ALL_PERMISSIONS],
+  ["tests/shared/dynamic/default", literalImports, []],
+  ["tests/shared/dynamic/granted", literalImports, DYNAMIC_IMPORTS],
+  ["tests/shared/dynamic/all", literalImports, ALL_PERMISSIONS],
+  ["src/empty", emptyImports, []],
+  ["src/members", restrictedMembers, []],
+  ["src/re-exports/default", RE_EXPORTS, []],
+  ["src/re-exports/all", RE_EXPORTS, ALL_PERMISSIONS],
+] as const;
+
+const cases = IMPORT_CASES.flatMap(([directory, samples, permissions]) =>
+  samples.map((code, index) => ({
+    code,
+    file: `${directory}/case-${index}.ts`,
+    permissions,
+  })),
+);
 
 const UNUSED_GRANT = /: this file is granted \w+, but uses nothing \w+ allows$/u;
 
-const isAnotherReport = (error: string) =>
-  error.startsWith(PREFER_NODE_PROTOCOL) || UNUSED_GRANT.test(error);
+const isRestrictedImportReport = (line: string) =>
+  !line.includes("unicorn(prefer-node-protocol):") && !UNUSED_GRANT.test(line);
 
-const withoutNodeProtocolHintsOrUnusedGrants = (
-  linted: readonly { readonly code: string; readonly errors: readonly string[] }[],
-) =>
-  linted.map(({ code, errors }) => ({
-    code,
-    errors: errors.filter((error) => !isAnotherReport(error)),
-  }));
-
-const reported = (cases: readonly (readonly [string, readonly string[]])[]) =>
-  cases.map(([code, errors]) => ({ code, errors: [...errors] }));
-
-const expectEachCaseReports = (
-  directory: string,
-  cases: readonly (readonly [string, readonly string[]])[],
-  allow: readonly string[] = [],
-) =>
-  Effect.gen(function* () {
-    expect(
-      withoutNodeProtocolHintsOrUnusedGrants(
-        yield* lintErrorsOfEachCase(
-          oxlintReport,
-          REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT,
-          directory,
-          cases.map(([code]) => code),
-          allow,
-        ),
-      ),
-    ).toEqual(reported(cases));
-  });
-
-export const restrictedImportsOutsideTheTestHome = Task.make({
-  name: "outside tests/, each restricted import is reported once, with a message that states only what is imported: Node built-ins Effect replaces, members of Bun that are restricted, assertions, test runners and loads of bun:test that name nothing, with a load that names nothing also reported by import(no-unassigned-import), while import =, import {}, re-exports and import() of a module no rule bans stay with the rule that owns them",
-  run: expectEachCaseReports("src", [
-    ['import { join } from "node:path";\n\nexport const USED = [join];', [NODE_PATH]],
-    ['import path = require("node:path");\n\nexport const USED = [path.join];', [REQUIRE_IMPORT]],
-    [
-      'export import path = require("node:path");',
-      ["sshkeda(no-re-exports): export import path re-exports another module", REQUIRE_IMPORT],
-    ],
-    ['export const load = () => import("node:path");', [NODE_PATH]],
-    ['import {} from "node:path";', [IMPORT_TYPE_SIDE_EFFECTS]],
-    [
-      'export { join } from "node:path";',
-      ["sshkeda(no-re-exports): export from node:path re-exports another module"],
-    ],
-    [
-      'export * from "node:path";',
-      ["sshkeda(no-re-exports): export * from node:path re-exports another module"],
-    ],
-    ['export const load = () => import("./local.ts");', [DYNAMIC_IMPORT]],
-    [
-      'import { file } from "bun";\n\nexport const USED = [file];',
-      ["eslint(no-restricted-imports): 'file' import from 'bun' is restricted."],
-    ],
-    [
-      'import type { file } from "bun";\n\nexport const read = (reader: typeof file) => reader;',
-      [],
-    ],
-    [
-      'import { expect } from "bun:test";\n\nexport const USED = [expect];',
-      ["sshkeda(no-assertions): asserts with expect from bun:test outside tests/"],
-    ],
-    [
-      'import assert from "node:assert/strict";\n\nexport const USED = [assert];',
-      ["sshkeda(no-assertions): asserts with node:assert/strict outside tests/"],
-    ],
-    [
-      'import { describe } from "bun:test";\n\nexport const USED = [describe];',
-      [runnerFromBunTest("describe")],
-    ],
-    [
-      'import * as runner from "bun:test";\n\nexport const USED = [runner.describe];',
-      [runnerFromBunTest("runner")],
-    ],
-    [
-      'export * from "bun:test";',
-      ["sshkeda(no-re-exports): export * from bun:test re-exports another module"],
-    ],
-    [
-      'import runner = require("bun:test");\n\nexport const USED = [runner.describe];',
-      [REQUIRE_IMPORT],
-    ],
-    ['import "bun:test";', [UNASSIGNED_IMPORT, RUNNER_MODULE_FROM_BUN_TEST]],
-    ['import {} from "bun:test";', [IMPORT_TYPE_SIDE_EFFECTS]],
-    ['import {} from "vitest";', [IMPORT_TYPE_SIDE_EFFECTS]],
-    ['import {} from "node:assert";', [IMPORT_TYPE_SIDE_EFFECTS]],
-    [
-      'import "vitest/node";',
-      [UNASSIGNED_IMPORT, "sshkeda(no-test-runners): imports a test runner from vitest/node"],
-    ],
-  ]),
-});
-
-export const restrictedImportsInTheTestHome = Task.make({
-  name: "in tests/, assertions pass while a test runner, a whole bun:test namespace, a load of bun:test that names nothing and an import() of an assertion module are each reported once by their ban, with the load that names nothing also reported by import(no-unassigned-import)",
-  run: expectEachCaseReports("tests/shared", [
-    ['import { expect } from "bun:test";\n\nexport const USED = [expect];', []],
-    ['import assert from "node:assert/strict";\n\nexport const USED = [assert];', []],
-    [
-      'import { describe } from "bun:test";\n\nexport const USED = [describe];',
-      [runnerFromBunTest("describe")],
-    ],
-    [
-      'import * as runner from "bun:test";\n\nexport const USED = [runner.describe];',
-      [runnerFromBunTest("runner")],
-    ],
-    ['import "bun:test";', [UNASSIGNED_IMPORT, RUNNER_MODULE_FROM_BUN_TEST]],
-    ['import { join } from "node:path";\n\nexport const USED = [join];', [NODE_PATH]],
-    ['export const load = () => import("node:assert");', [DYNAMIC_IMPORT]],
-  ]),
-});
-
-export const builtinImportsInFilesGrantedDynamicImports = Task.make({
-  name: "a file granted importsDynamically may import() a module no rule bans, but a literal import() of a module a ban covers is still reported once, by that module's ban",
-  run: expectEachCaseReports(
-    "src",
-    [
-      ['export const load = () => import("node:path");', [NODE_PATH]],
-      [
-        'export const load = () => import("node:child_process");',
-        [
-          "sshkeda(no-command-spawn): node:child_process starts a command in a way no file may; start it through Effect ChildProcess in a file allowed spawnsCommands",
-        ],
-      ],
-      [
-        'export const load = () => import("bun:sqlite");',
-        [
-          "sshkeda(no-sql-clients): bun:sqlite is a SQL client no file may use; use Effect SQL in a file allowed usesSqlDatabases",
-        ],
-      ],
-      [
-        'export const load = () => import("node:fs/promises");',
-        [
-          "sshkeda(no-node-file-system): node:fs/promises reaches the file system in a way no file may; use the Effect FileSystem service, or take a file lock with open from node:fs/promises and constants from node:fs in a file allowed locksFiles",
-        ],
-      ],
-      ['export const load = () => import("./local.ts");', []],
-      ["export const load = (name: string) => import(name);", []],
-    ],
-    ["importsDynamically"],
-  ),
-});
-
-const MODULE_IN_A_PATTERN = "x";
-
-const moduleOfPattern = (pattern: string) =>
-  pattern.replaceAll(MODULE_PATTERN_WILDCARD, MODULE_IN_A_PATTERN);
-
-const DYNAMIC_IMPORTS = "importsDynamically";
-
-const NODE_BUILTIN_BANS = Object.entries(NODE_BUILTIN_RULES).flatMap(([rule, { modules }]) =>
-  modules.flatMap((module) =>
-    [`node:${module}`, module, `bun:${module}`].map((specifier) => ({
-      module: specifier,
-      rule: `sshkeda(${rule})`,
-    })),
-  ),
-);
-
-const BANNED_MODULES = [
-  ...NODE_BUILTIN_BANS.map(({ module }) => module),
-  BUN_TEST,
-  ...TEST_RUNNER_MODULES,
-  "vitest/x",
-  ...GRANTABLE_BAN_NAMES.flatMap((permission) =>
-    bansByKind(everyBanOf(PERMISSION_BANS[permission])).module.flatMap(({ modulePatterns }) =>
-      modulePatterns.flatMap((pattern) => equivalentModuleSpecifiers(moduleOfPattern(pattern))),
-    ),
-  ),
-  ...ASSERTION_MODULES,
-  ...EFFECT_TESTING_MODULES,
-];
-
-const UNBOUND_METHOD = "typescript(unbound-method)";
-
-const rulesOf = (errors: readonly string[]) =>
-  errors
-    .filter((error) => !UNUSED_GRANT.test(error))
-    .map((error) => error.slice(0, error.indexOf(": ")))
-    .filter((rule) => rule !== PREFER_NODE_PROTOCOL && rule !== UNBOUND_METHOD);
-
-const expectEachGrantedCaseReportsOnce = (
-  directory: string,
-  cases: readonly {
-    readonly code: string;
-    readonly allow: readonly string[];
-    readonly rules: readonly string[];
-  }[],
-  enclosingGrants: Readonly<Record<string, { readonly allow: readonly string[] }>> = {},
-) =>
-  Effect.gen(function* () {
-    const linted = yield* lintErrorsOfGrantedCases(
-      oxlintReport,
-      REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT,
-      directory,
-      cases,
-      enclosingGrants,
-    );
-    expect(linted.map(({ code, errors }) => ({ code, rules: rulesOf(errors) }))).toEqual(
-      cases.map(({ code, rules }) => ({ code, rules: [...rules] })),
-    );
-  });
-
-const literalImportOf = (module: string) => `export const load = () => import("${module}");`;
-
-const literalImportCases = (allow: readonly string[]) =>
-  NODE_BUILTIN_BANS.map(({ module, rule }) => ({
-    code: literalImportOf(module),
-    allow,
-    rules: [rule],
-  }));
-
-const GRANTS_AROUND_A_MODULE_BAN = [[], [DYNAMIC_IMPORTS], GRANTABLE_BAN_NAMES];
-
-export const literalImportsOfEveryBuiltin = Task.make({
-  name: "a literal import() of a Node built-in Effect replaces is reported once, by that module's ban, in a file granted nothing, importsDynamically or every permission",
+export const restrictedImportsAreReportedOnce = Task.make({
+  name: "Check reports each restricted import once with the same rule and message across source, tests and grants",
   run: Effect.gen(function* () {
-    for (const allow of GRANTS_AROUND_A_MODULE_BAN) {
-      yield* expectEachGrantedCaseReportsOnce("src", literalImportCases(allow));
-    }
+    const grants = Object.fromEntries(
+      cases
+        .filter(({ permissions }) => permissions.length > 0)
+        .map(({ file, permissions }) => [file, { permissions }]),
+    );
+    const { status, tasks, diagnostics } = yield* checkOutput({
+      selectors: ["oxlint"],
+      files: {
+        "oxlint.config.ts": lintConfigSource(yield* encodeFixtureJson(grants)),
+        "src/source/local.ts": "export const LOCAL = 1;\n",
+        "src/granted/local.ts": "export const LOCAL = 1;\n",
+        ...Object.fromEntries(cases.map(({ file, code }) => [file, code])),
+      },
+    });
+    const output = {
+      status,
+      tasks,
+      diagnostics: diagnostics.filter((line) => isRestrictedImportReport(line)),
+    };
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        oxlint: "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
+      },
+      diagnostics: [
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] src/dynamic/all/case-0.ts:1:34: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] src/dynamic/all/case-1.ts:1:34: sshkeda(no-node-path): importing path is banned",
+        "error: [oxlint] src/dynamic/all/case-10.ts:1:34: sshkeda(no-node-crypto): importing crypto is banned",
+        "error: [oxlint] src/dynamic/all/case-11.ts:1:34: sshkeda(no-node-crypto): importing bun:crypto is banned",
+        "error: [oxlint] src/dynamic/all/case-12.ts:1:34: sshkeda(no-node-os): importing node:os is banned",
+        "error: [oxlint] src/dynamic/all/case-13.ts:1:34: sshkeda(no-node-os): importing os is banned",
+        "error: [oxlint] src/dynamic/all/case-14.ts:1:34: sshkeda(no-node-os): importing bun:os is banned",
+        "error: [oxlint] src/dynamic/all/case-15.ts:1:34: sshkeda(no-node-http): importing node:http is banned",
+        "error: [oxlint] src/dynamic/all/case-16.ts:1:34: sshkeda(no-node-http): importing http is banned",
+        "error: [oxlint] src/dynamic/all/case-17.ts:1:34: sshkeda(no-node-http): importing bun:http is banned",
+        "error: [oxlint] src/dynamic/all/case-18.ts:1:34: sshkeda(no-node-http): importing node:https is banned",
+        "error: [oxlint] src/dynamic/all/case-19.ts:1:34: sshkeda(no-node-http): importing https is banned",
+        "error: [oxlint] src/dynamic/all/case-2.ts:1:34: sshkeda(no-node-path): importing bun:path is banned",
+        "error: [oxlint] src/dynamic/all/case-20.ts:1:34: sshkeda(no-node-http): importing bun:https is banned",
+        "error: [oxlint] src/dynamic/all/case-21.ts:1:34: sshkeda(no-node-stream): importing node:stream is banned",
+        "error: [oxlint] src/dynamic/all/case-22.ts:1:34: sshkeda(no-node-stream): importing stream is banned",
+        "error: [oxlint] src/dynamic/all/case-23.ts:1:34: sshkeda(no-node-stream): importing bun:stream is banned",
+        "error: [oxlint] src/dynamic/all/case-24.ts:1:34: sshkeda(no-node-timers): importing node:timers is banned",
+        "error: [oxlint] src/dynamic/all/case-25.ts:1:34: sshkeda(no-node-timers): importing timers is banned",
+        "error: [oxlint] src/dynamic/all/case-26.ts:1:34: sshkeda(no-node-timers): importing bun:timers is banned",
+        "error: [oxlint] src/dynamic/all/case-27.ts:1:34: sshkeda(no-node-timers): importing node:timers/promises is banned",
+        "error: [oxlint] src/dynamic/all/case-28.ts:1:34: sshkeda(no-node-timers): importing timers/promises is banned",
+        "error: [oxlint] src/dynamic/all/case-29.ts:1:34: sshkeda(no-node-timers): importing bun:timers/promises is banned",
+        "error: [oxlint] src/dynamic/all/case-3.ts:1:34: sshkeda(no-node-path): importing node:path/posix is banned",
+        "error: [oxlint] src/dynamic/all/case-30.ts:1:34: sshkeda(no-node-timers): importing node:perf_hooks is banned",
+        "error: [oxlint] src/dynamic/all/case-31.ts:1:34: sshkeda(no-node-timers): importing perf_hooks is banned",
+        "error: [oxlint] src/dynamic/all/case-32.ts:1:34: sshkeda(no-node-timers): importing bun:perf_hooks is banned",
+        "error: [oxlint] src/dynamic/all/case-4.ts:1:34: sshkeda(no-node-path): importing path/posix is banned",
+        "error: [oxlint] src/dynamic/all/case-5.ts:1:34: sshkeda(no-node-path): importing bun:path/posix is banned",
+        "error: [oxlint] src/dynamic/all/case-6.ts:1:34: sshkeda(no-node-path): importing node:path/win32 is banned",
+        "error: [oxlint] src/dynamic/all/case-7.ts:1:34: sshkeda(no-node-path): importing path/win32 is banned",
+        "error: [oxlint] src/dynamic/all/case-8.ts:1:34: sshkeda(no-node-path): importing bun:path/win32 is banned",
+        "error: [oxlint] src/dynamic/all/case-9.ts:1:34: sshkeda(no-node-crypto): importing node:crypto is banned",
+        "error: [oxlint] src/dynamic/default/case-0.ts:1:34: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] src/dynamic/default/case-1.ts:1:34: sshkeda(no-node-path): importing path is banned",
+        "error: [oxlint] src/dynamic/default/case-10.ts:1:34: sshkeda(no-node-crypto): importing crypto is banned",
+        "error: [oxlint] src/dynamic/default/case-11.ts:1:34: sshkeda(no-node-crypto): importing bun:crypto is banned",
+        "error: [oxlint] src/dynamic/default/case-12.ts:1:34: sshkeda(no-node-os): importing node:os is banned",
+        "error: [oxlint] src/dynamic/default/case-13.ts:1:34: sshkeda(no-node-os): importing os is banned",
+        "error: [oxlint] src/dynamic/default/case-14.ts:1:34: sshkeda(no-node-os): importing bun:os is banned",
+        "error: [oxlint] src/dynamic/default/case-15.ts:1:34: sshkeda(no-node-http): importing node:http is banned",
+        "error: [oxlint] src/dynamic/default/case-16.ts:1:34: sshkeda(no-node-http): importing http is banned",
+        "error: [oxlint] src/dynamic/default/case-17.ts:1:34: sshkeda(no-node-http): importing bun:http is banned",
+        "error: [oxlint] src/dynamic/default/case-18.ts:1:34: sshkeda(no-node-http): importing node:https is banned",
+        "error: [oxlint] src/dynamic/default/case-19.ts:1:34: sshkeda(no-node-http): importing https is banned",
+        "error: [oxlint] src/dynamic/default/case-2.ts:1:34: sshkeda(no-node-path): importing bun:path is banned",
+        "error: [oxlint] src/dynamic/default/case-20.ts:1:34: sshkeda(no-node-http): importing bun:https is banned",
+        "error: [oxlint] src/dynamic/default/case-21.ts:1:34: sshkeda(no-node-stream): importing node:stream is banned",
+        "error: [oxlint] src/dynamic/default/case-22.ts:1:34: sshkeda(no-node-stream): importing stream is banned",
+        "error: [oxlint] src/dynamic/default/case-23.ts:1:34: sshkeda(no-node-stream): importing bun:stream is banned",
+        "error: [oxlint] src/dynamic/default/case-24.ts:1:34: sshkeda(no-node-timers): importing node:timers is banned",
+        "error: [oxlint] src/dynamic/default/case-25.ts:1:34: sshkeda(no-node-timers): importing timers is banned",
+        "error: [oxlint] src/dynamic/default/case-26.ts:1:34: sshkeda(no-node-timers): importing bun:timers is banned",
+        "error: [oxlint] src/dynamic/default/case-27.ts:1:34: sshkeda(no-node-timers): importing node:timers/promises is banned",
+        "error: [oxlint] src/dynamic/default/case-28.ts:1:34: sshkeda(no-node-timers): importing timers/promises is banned",
+        "error: [oxlint] src/dynamic/default/case-29.ts:1:34: sshkeda(no-node-timers): importing bun:timers/promises is banned",
+        "error: [oxlint] src/dynamic/default/case-3.ts:1:34: sshkeda(no-node-path): importing node:path/posix is banned",
+        "error: [oxlint] src/dynamic/default/case-30.ts:1:34: sshkeda(no-node-timers): importing node:perf_hooks is banned",
+        "error: [oxlint] src/dynamic/default/case-31.ts:1:34: sshkeda(no-node-timers): importing perf_hooks is banned",
+        "error: [oxlint] src/dynamic/default/case-32.ts:1:34: sshkeda(no-node-timers): importing bun:perf_hooks is banned",
+        "error: [oxlint] src/dynamic/default/case-4.ts:1:34: sshkeda(no-node-path): importing path/posix is banned",
+        "error: [oxlint] src/dynamic/default/case-5.ts:1:34: sshkeda(no-node-path): importing bun:path/posix is banned",
+        "error: [oxlint] src/dynamic/default/case-6.ts:1:34: sshkeda(no-node-path): importing node:path/win32 is banned",
+        "error: [oxlint] src/dynamic/default/case-7.ts:1:34: sshkeda(no-node-path): importing path/win32 is banned",
+        "error: [oxlint] src/dynamic/default/case-8.ts:1:34: sshkeda(no-node-path): importing bun:path/win32 is banned",
+        "error: [oxlint] src/dynamic/default/case-9.ts:1:34: sshkeda(no-node-crypto): importing node:crypto is banned",
+        "error: [oxlint] src/dynamic/granted/case-0.ts:1:34: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] src/dynamic/granted/case-1.ts:1:34: sshkeda(no-node-path): importing path is banned",
+        "error: [oxlint] src/dynamic/granted/case-10.ts:1:34: sshkeda(no-node-crypto): importing crypto is banned",
+        "error: [oxlint] src/dynamic/granted/case-11.ts:1:34: sshkeda(no-node-crypto): importing bun:crypto is banned",
+        "error: [oxlint] src/dynamic/granted/case-12.ts:1:34: sshkeda(no-node-os): importing node:os is banned",
+        "error: [oxlint] src/dynamic/granted/case-13.ts:1:34: sshkeda(no-node-os): importing os is banned",
+        "error: [oxlint] src/dynamic/granted/case-14.ts:1:34: sshkeda(no-node-os): importing bun:os is banned",
+        "error: [oxlint] src/dynamic/granted/case-15.ts:1:34: sshkeda(no-node-http): importing node:http is banned",
+        "error: [oxlint] src/dynamic/granted/case-16.ts:1:34: sshkeda(no-node-http): importing http is banned",
+        "error: [oxlint] src/dynamic/granted/case-17.ts:1:34: sshkeda(no-node-http): importing bun:http is banned",
+        "error: [oxlint] src/dynamic/granted/case-18.ts:1:34: sshkeda(no-node-http): importing node:https is banned",
+        "error: [oxlint] src/dynamic/granted/case-19.ts:1:34: sshkeda(no-node-http): importing https is banned",
+        "error: [oxlint] src/dynamic/granted/case-2.ts:1:34: sshkeda(no-node-path): importing bun:path is banned",
+        "error: [oxlint] src/dynamic/granted/case-20.ts:1:34: sshkeda(no-node-http): importing bun:https is banned",
+        "error: [oxlint] src/dynamic/granted/case-21.ts:1:34: sshkeda(no-node-stream): importing node:stream is banned",
+        "error: [oxlint] src/dynamic/granted/case-22.ts:1:34: sshkeda(no-node-stream): importing stream is banned",
+        "error: [oxlint] src/dynamic/granted/case-23.ts:1:34: sshkeda(no-node-stream): importing bun:stream is banned",
+        "error: [oxlint] src/dynamic/granted/case-24.ts:1:34: sshkeda(no-node-timers): importing node:timers is banned",
+        "error: [oxlint] src/dynamic/granted/case-25.ts:1:34: sshkeda(no-node-timers): importing timers is banned",
+        "error: [oxlint] src/dynamic/granted/case-26.ts:1:34: sshkeda(no-node-timers): importing bun:timers is banned",
+        "error: [oxlint] src/dynamic/granted/case-27.ts:1:34: sshkeda(no-node-timers): importing node:timers/promises is banned",
+        "error: [oxlint] src/dynamic/granted/case-28.ts:1:34: sshkeda(no-node-timers): importing timers/promises is banned",
+        "error: [oxlint] src/dynamic/granted/case-29.ts:1:34: sshkeda(no-node-timers): importing bun:timers/promises is banned",
+        "error: [oxlint] src/dynamic/granted/case-3.ts:1:34: sshkeda(no-node-path): importing node:path/posix is banned",
+        "error: [oxlint] src/dynamic/granted/case-30.ts:1:34: sshkeda(no-node-timers): importing node:perf_hooks is banned",
+        "error: [oxlint] src/dynamic/granted/case-31.ts:1:34: sshkeda(no-node-timers): importing perf_hooks is banned",
+        "error: [oxlint] src/dynamic/granted/case-32.ts:1:34: sshkeda(no-node-timers): importing bun:perf_hooks is banned",
+        "error: [oxlint] src/dynamic/granted/case-4.ts:1:34: sshkeda(no-node-path): importing path/posix is banned",
+        "error: [oxlint] src/dynamic/granted/case-5.ts:1:34: sshkeda(no-node-path): importing bun:path/posix is banned",
+        "error: [oxlint] src/dynamic/granted/case-6.ts:1:34: sshkeda(no-node-path): importing node:path/win32 is banned",
+        "error: [oxlint] src/dynamic/granted/case-7.ts:1:34: sshkeda(no-node-path): importing path/win32 is banned",
+        "error: [oxlint] src/dynamic/granted/case-8.ts:1:34: sshkeda(no-node-path): importing bun:path/win32 is banned",
+        "error: [oxlint] src/dynamic/granted/case-9.ts:1:34: sshkeda(no-node-crypto): importing node:crypto is banned",
+        "error: [oxlint] src/empty/case-0.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-1.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-10.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-11.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-12.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-13.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-14.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-15.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-16.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-17.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-18.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-19.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-2.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-20.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-21.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-22.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-23.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-24.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-25.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-26.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-27.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-28.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-29.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-3.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-30.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-31.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-32.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-33.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-34.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-35.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-36.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-37.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-38.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-39.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-4.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-40.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-41.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-42.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-43.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-44.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-45.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-46.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-47.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-48.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-49.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-5.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-50.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-51.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-52.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-53.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-54.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-55.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-56.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-57.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-58.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-59.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-6.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-60.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-61.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-62.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-63.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-64.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-65.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-66.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-67.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-68.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-69.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-7.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-70.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-71.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-72.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-73.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-74.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-75.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-76.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-77.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-78.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-79.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-8.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-80.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-81.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-82.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/empty/case-9.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/granted/case-0.ts:1:34: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] src/granted/case-1.ts:1:34: sshkeda(no-command-spawn): node:child_process starts a command in a way no file may; start it through Effect ChildProcess in a file allowed spawnsCommands",
+        "error: [oxlint] src/granted/case-2.ts:1:34: sshkeda(no-sql-clients): bun:sqlite is a SQL client no file may use; use Effect SQL in a file allowed usesSqlDatabases",
+        "error: [oxlint] src/granted/case-3.ts:1:34: sshkeda(no-node-file-system): node:fs/promises reaches the file system in a way no file may; use the Effect FileSystem service, or open file handles with open from node:fs/promises and constants from node:fs in a file allowed opensFileHandles",
+        "error: [oxlint] src/members/case-0.ts:1:10: eslint(no-restricted-imports): 'sleep' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-1.ts:1:10: eslint(no-restricted-imports): 'sleep' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-10.ts:1:10: eslint(no-restricted-imports): 'serve' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-12.ts:1:10: eslint(no-restricted-imports): 'exitCode' import from 'node:process' is restricted.",
+        "error: [oxlint] src/members/case-13.ts:1:10: eslint(no-restricted-imports): 'exitCode' import from 'node:process' is restricted.",
+        "error: [oxlint] src/members/case-15.ts:1:10: eslint(no-restricted-imports): 'exitCode' import from 'process' is restricted.",
+        "error: [oxlint] src/members/case-16.ts:1:10: eslint(no-restricted-imports): 'exitCode' import from 'process' is restricted.",
+        "error: [oxlint] src/members/case-18.ts:1:10: eslint(no-restricted-imports): 'exitCode' import from 'bun:process' is restricted.",
+        "error: [oxlint] src/members/case-19.ts:1:10: eslint(no-restricted-imports): 'exitCode' import from 'bun:process' is restricted.",
+        "error: [oxlint] src/members/case-20.ts:1:10: eslint(no-restricted-imports): 'getBuiltinModule' import from 'node:process' is restricted.",
+        "error: [oxlint] src/members/case-21.ts:1:10: eslint(no-restricted-imports): 'getBuiltinModule' import from 'node:process' is restricted.",
+        "error: [oxlint] src/members/case-23.ts:1:10: eslint(no-restricted-imports): 'getBuiltinModule' import from 'process' is restricted.",
+        "error: [oxlint] src/members/case-24.ts:1:10: eslint(no-restricted-imports): 'getBuiltinModule' import from 'process' is restricted.",
+        "error: [oxlint] src/members/case-26.ts:1:10: eslint(no-restricted-imports): 'getBuiltinModule' import from 'bun:process' is restricted.",
+        "error: [oxlint] src/members/case-27.ts:1:10: eslint(no-restricted-imports): 'getBuiltinModule' import from 'bun:process' is restricted.",
+        "error: [oxlint] src/members/case-28.ts:1:10: eslint(no-restricted-imports): 'hrtime' import from 'node:process' is restricted.",
+        "error: [oxlint] src/members/case-29.ts:1:10: eslint(no-restricted-imports): 'hrtime' import from 'node:process' is restricted.",
+        "error: [oxlint] src/members/case-3.ts:1:10: eslint(no-restricted-imports): 'file' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-31.ts:1:10: eslint(no-restricted-imports): 'hrtime' import from 'process' is restricted.",
+        "error: [oxlint] src/members/case-32.ts:1:10: eslint(no-restricted-imports): 'hrtime' import from 'process' is restricted.",
+        "error: [oxlint] src/members/case-34.ts:1:10: eslint(no-restricted-imports): 'hrtime' import from 'bun:process' is restricted.",
+        "error: [oxlint] src/members/case-35.ts:1:10: eslint(no-restricted-imports): 'hrtime' import from 'bun:process' is restricted.",
+        "error: [oxlint] src/members/case-36.ts:1:10: eslint(no-restricted-imports): 'uptime' import from 'node:process' is restricted.",
+        "error: [oxlint] src/members/case-37.ts:1:10: eslint(no-restricted-imports): 'uptime' import from 'node:process' is restricted.",
+        "error: [oxlint] src/members/case-39.ts:1:10: eslint(no-restricted-imports): 'uptime' import from 'process' is restricted.",
+        "error: [oxlint] src/members/case-4.ts:1:10: eslint(no-restricted-imports): 'file' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-40.ts:1:10: eslint(no-restricted-imports): 'uptime' import from 'process' is restricted.",
+        "error: [oxlint] src/members/case-42.ts:1:10: eslint(no-restricted-imports): 'uptime' import from 'bun:process' is restricted.",
+        "error: [oxlint] src/members/case-43.ts:1:10: eslint(no-restricted-imports): 'uptime' import from 'bun:process' is restricted.",
+        "error: [oxlint] src/members/case-44.ts:1:10: eslint(no-restricted-imports): 'nanoseconds' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-45.ts:1:10: eslint(no-restricted-imports): 'nanoseconds' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-47.ts:1:10: eslint(no-restricted-imports): 'sleepSync' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-48.ts:1:10: eslint(no-restricted-imports): 'sleepSync' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-6.ts:1:10: eslint(no-restricted-imports): 'write' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-7.ts:1:10: eslint(no-restricted-imports): 'write' import from 'bun' is restricted.",
+        "error: [oxlint] src/members/case-9.ts:1:10: eslint(no-restricted-imports): 'serve' import from 'bun' is restricted.",
+        "error: [oxlint] src/re-exports/all/case-0.ts:1:1: sshkeda(no-re-exports): export * from node:path re-exports another module",
+        "error: [oxlint] src/re-exports/all/case-1.ts:1:1: sshkeda(no-re-exports): export * from bun:test re-exports another module",
+        "error: [oxlint] src/re-exports/all/case-2.ts:1:1: sshkeda(no-re-exports): export * as namespace from effect/testing re-exports another module",
+        "error: [oxlint] src/re-exports/all/case-3.ts:1:1: sshkeda(no-re-exports): export from node:child_process re-exports another module",
+        "error: [oxlint] src/re-exports/all/case-4.ts:1:1: sshkeda(no-re-exports): export from bun:test re-exports another module",
+        "error: [oxlint] src/re-exports/all/case-5.ts:1:1: sshkeda(no-re-exports): export from effect/Layer re-exports another module",
+        "error: [oxlint] src/re-exports/default/case-0.ts:1:1: sshkeda(no-re-exports): export * from node:path re-exports another module",
+        "error: [oxlint] src/re-exports/default/case-1.ts:1:1: sshkeda(no-re-exports): export * from bun:test re-exports another module",
+        "error: [oxlint] src/re-exports/default/case-2.ts:1:1: sshkeda(no-re-exports): export * as namespace from effect/testing re-exports another module",
+        "error: [oxlint] src/re-exports/default/case-3.ts:1:1: sshkeda(no-re-exports): export from node:child_process re-exports another module",
+        "error: [oxlint] src/re-exports/default/case-4.ts:1:1: sshkeda(no-re-exports): export from bun:test re-exports another module",
+        "error: [oxlint] src/re-exports/default/case-5.ts:1:1: sshkeda(no-re-exports): export from effect/Layer re-exports another module",
+        "error: [oxlint] src/source/case-0.ts:1:22: sshkeda(no-node-path): importing node:path is banned",
+        'error: [oxlint] src/source/case-1.ts:1:1: typescript(no-require-imports): Expected "import" statement instead of "require" call',
+        "error: [oxlint] src/source/case-10.ts:1:10: sshkeda(no-assertions): asserts with expect from bun:test outside tests/",
+        "error: [oxlint] src/source/case-11.ts:1:20: sshkeda(no-assertions): asserts with node:assert/strict outside tests/",
+        "error: [oxlint] src/source/case-12.ts:1:26: sshkeda(no-test-runners): imports describe from bun:test",
+        "error: [oxlint] src/source/case-13.ts:1:25: sshkeda(no-test-runners): imports runner from bun:test",
+        "error: [oxlint] src/source/case-14.ts:1:1: sshkeda(no-re-exports): export * from bun:test re-exports another module",
+        'error: [oxlint] src/source/case-15.ts:1:1: typescript(no-require-imports): Expected "import" statement instead of "require" call',
+        "error: [oxlint] src/source/case-16.ts:1:1: import(no-unassigned-import): Imported module should be assigned",
+        "error: [oxlint] src/source/case-16.ts:1:8: sshkeda(no-test-runners): imports a test runner from bun:test",
+        "error: [oxlint] src/source/case-17.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/source/case-18.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/source/case-19.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/source/case-2.ts:1:8: sshkeda(no-re-exports): export import path re-exports another module",
+        'error: [oxlint] src/source/case-2.ts:1:8: typescript(no-require-imports): Expected "import" statement instead of "require" call',
+        "error: [oxlint] src/source/case-20.ts:1:1: import(no-unassigned-import): Imported module should be assigned",
+        "error: [oxlint] src/source/case-20.ts:1:8: sshkeda(no-test-runners): imports a test runner from vitest/node",
+        "error: [oxlint] src/source/case-3.ts:1:34: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] src/source/case-4.ts:1:1: typescript(no-import-type-side-effects): TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.",
+        "error: [oxlint] src/source/case-5.ts:1:1: sshkeda(no-re-exports): export from node:path re-exports another module",
+        "error: [oxlint] src/source/case-6.ts:1:1: sshkeda(no-re-exports): export * from node:path re-exports another module",
+        "error: [oxlint] src/source/case-7.ts:1:27: sshkeda(no-dynamic-import): dynamic import() is banned",
+        "error: [oxlint] src/source/case-8.ts:1:10: eslint(no-restricted-imports): 'file' import from 'bun' is restricted.",
+        "error: [oxlint] tests/shared/dynamic/all/case-0.ts:1:34: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-1.ts:1:34: sshkeda(no-node-path): importing path is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-10.ts:1:34: sshkeda(no-node-crypto): importing crypto is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-11.ts:1:34: sshkeda(no-node-crypto): importing bun:crypto is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-12.ts:1:34: sshkeda(no-node-os): importing node:os is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-13.ts:1:34: sshkeda(no-node-os): importing os is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-14.ts:1:34: sshkeda(no-node-os): importing bun:os is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-15.ts:1:34: sshkeda(no-node-http): importing node:http is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-16.ts:1:34: sshkeda(no-node-http): importing http is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-17.ts:1:34: sshkeda(no-node-http): importing bun:http is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-18.ts:1:34: sshkeda(no-node-http): importing node:https is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-19.ts:1:34: sshkeda(no-node-http): importing https is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-2.ts:1:34: sshkeda(no-node-path): importing bun:path is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-20.ts:1:34: sshkeda(no-node-http): importing bun:https is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-21.ts:1:34: sshkeda(no-node-stream): importing node:stream is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-22.ts:1:34: sshkeda(no-node-stream): importing stream is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-23.ts:1:34: sshkeda(no-node-stream): importing bun:stream is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-24.ts:1:34: sshkeda(no-node-timers): importing node:timers is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-25.ts:1:34: sshkeda(no-node-timers): importing timers is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-26.ts:1:34: sshkeda(no-node-timers): importing bun:timers is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-27.ts:1:34: sshkeda(no-node-timers): importing node:timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-28.ts:1:34: sshkeda(no-node-timers): importing timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-29.ts:1:34: sshkeda(no-node-timers): importing bun:timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-3.ts:1:34: sshkeda(no-node-path): importing node:path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-30.ts:1:34: sshkeda(no-node-timers): importing node:perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-31.ts:1:34: sshkeda(no-node-timers): importing perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-32.ts:1:34: sshkeda(no-node-timers): importing bun:perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-4.ts:1:34: sshkeda(no-node-path): importing path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-5.ts:1:34: sshkeda(no-node-path): importing bun:path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-6.ts:1:34: sshkeda(no-node-path): importing node:path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-7.ts:1:34: sshkeda(no-node-path): importing path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-8.ts:1:34: sshkeda(no-node-path): importing bun:path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/all/case-9.ts:1:34: sshkeda(no-node-crypto): importing node:crypto is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-0.ts:1:34: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-1.ts:1:34: sshkeda(no-node-path): importing path is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-10.ts:1:34: sshkeda(no-node-crypto): importing crypto is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-11.ts:1:34: sshkeda(no-node-crypto): importing bun:crypto is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-12.ts:1:34: sshkeda(no-node-os): importing node:os is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-13.ts:1:34: sshkeda(no-node-os): importing os is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-14.ts:1:34: sshkeda(no-node-os): importing bun:os is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-15.ts:1:34: sshkeda(no-node-http): importing node:http is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-16.ts:1:34: sshkeda(no-node-http): importing http is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-17.ts:1:34: sshkeda(no-node-http): importing bun:http is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-18.ts:1:34: sshkeda(no-node-http): importing node:https is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-19.ts:1:34: sshkeda(no-node-http): importing https is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-2.ts:1:34: sshkeda(no-node-path): importing bun:path is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-20.ts:1:34: sshkeda(no-node-http): importing bun:https is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-21.ts:1:34: sshkeda(no-node-stream): importing node:stream is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-22.ts:1:34: sshkeda(no-node-stream): importing stream is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-23.ts:1:34: sshkeda(no-node-stream): importing bun:stream is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-24.ts:1:34: sshkeda(no-node-timers): importing node:timers is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-25.ts:1:34: sshkeda(no-node-timers): importing timers is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-26.ts:1:34: sshkeda(no-node-timers): importing bun:timers is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-27.ts:1:34: sshkeda(no-node-timers): importing node:timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-28.ts:1:34: sshkeda(no-node-timers): importing timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-29.ts:1:34: sshkeda(no-node-timers): importing bun:timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-3.ts:1:34: sshkeda(no-node-path): importing node:path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-30.ts:1:34: sshkeda(no-node-timers): importing node:perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-31.ts:1:34: sshkeda(no-node-timers): importing perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-32.ts:1:34: sshkeda(no-node-timers): importing bun:perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-4.ts:1:34: sshkeda(no-node-path): importing path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-5.ts:1:34: sshkeda(no-node-path): importing bun:path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-6.ts:1:34: sshkeda(no-node-path): importing node:path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-7.ts:1:34: sshkeda(no-node-path): importing path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-8.ts:1:34: sshkeda(no-node-path): importing bun:path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/default/case-9.ts:1:34: sshkeda(no-node-crypto): importing node:crypto is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-0.ts:1:34: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-1.ts:1:34: sshkeda(no-node-path): importing path is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-10.ts:1:34: sshkeda(no-node-crypto): importing crypto is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-11.ts:1:34: sshkeda(no-node-crypto): importing bun:crypto is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-12.ts:1:34: sshkeda(no-node-os): importing node:os is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-13.ts:1:34: sshkeda(no-node-os): importing os is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-14.ts:1:34: sshkeda(no-node-os): importing bun:os is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-15.ts:1:34: sshkeda(no-node-http): importing node:http is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-16.ts:1:34: sshkeda(no-node-http): importing http is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-17.ts:1:34: sshkeda(no-node-http): importing bun:http is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-18.ts:1:34: sshkeda(no-node-http): importing node:https is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-19.ts:1:34: sshkeda(no-node-http): importing https is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-2.ts:1:34: sshkeda(no-node-path): importing bun:path is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-20.ts:1:34: sshkeda(no-node-http): importing bun:https is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-21.ts:1:34: sshkeda(no-node-stream): importing node:stream is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-22.ts:1:34: sshkeda(no-node-stream): importing stream is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-23.ts:1:34: sshkeda(no-node-stream): importing bun:stream is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-24.ts:1:34: sshkeda(no-node-timers): importing node:timers is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-25.ts:1:34: sshkeda(no-node-timers): importing timers is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-26.ts:1:34: sshkeda(no-node-timers): importing bun:timers is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-27.ts:1:34: sshkeda(no-node-timers): importing node:timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-28.ts:1:34: sshkeda(no-node-timers): importing timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-29.ts:1:34: sshkeda(no-node-timers): importing bun:timers/promises is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-3.ts:1:34: sshkeda(no-node-path): importing node:path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-30.ts:1:34: sshkeda(no-node-timers): importing node:perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-31.ts:1:34: sshkeda(no-node-timers): importing perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-32.ts:1:34: sshkeda(no-node-timers): importing bun:perf_hooks is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-4.ts:1:34: sshkeda(no-node-path): importing path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-5.ts:1:34: sshkeda(no-node-path): importing bun:path/posix is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-6.ts:1:34: sshkeda(no-node-path): importing node:path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-7.ts:1:34: sshkeda(no-node-path): importing path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-8.ts:1:34: sshkeda(no-node-path): importing bun:path/win32 is banned",
+        "error: [oxlint] tests/shared/dynamic/granted/case-9.ts:1:34: sshkeda(no-node-crypto): importing node:crypto is banned",
+        "error: [oxlint] tests/shared/test/case-2.ts:1:26: sshkeda(no-test-runners): imports describe from bun:test",
+        "error: [oxlint] tests/shared/test/case-3.ts:1:25: sshkeda(no-test-runners): imports runner from bun:test",
+        "error: [oxlint] tests/shared/test/case-4.ts:1:1: import(no-unassigned-import): Imported module should be assigned",
+        "error: [oxlint] tests/shared/test/case-4.ts:1:8: sshkeda(no-test-runners): imports a test runner from bun:test",
+        "error: [oxlint] tests/shared/test/case-5.ts:1:22: sshkeda(no-node-path): importing node:path is banned",
+        "error: [oxlint] tests/shared/test/case-6.ts:1:27: sshkeda(no-dynamic-import): dynamic import() is banned",
+      ],
+    });
   }),
-});
-
-export const literalImportsOfEveryBuiltinInTheTestHome = Task.make({
-  name: "in tests/, a literal import() of a Node built-in Effect replaces is reported once, by that module's ban, whatever the file is granted",
-  run: Effect.gen(function* () {
-    for (const allow of GRANTS_AROUND_A_MODULE_BAN) {
-      yield* expectEachGrantedCaseReportsOnce("tests/shared", literalImportCases(allow));
-    }
-  }),
-});
-
-export const emptyNamedImportsOfEveryBannedModule = Task.make({
-  name: "import {} from a banned module is reported once, by typescript(no-import-type-side-effects), like import {} from bun:test",
-  run: expectEachGrantedCaseReportsOnce(
-    "src",
-    BANNED_MODULES.map((module) => ({
-      code: `import {} from "${module}";`,
-      allow: [],
-      rules: ["typescript(no-import-type-side-effects)"],
-    })),
-  ),
-});
-
-const RESTRICTED_MEMBER_RULE = "eslint(no-restricted-imports)";
-
-const BUN_ALIAS_PROTOCOL = "bun:";
-
-export const importsOfEveryRestrictedMember = Task.make({
-  name: "a named import of a restricted Bun or process member is reported once, by no-restricted-imports, from bun:process too, and a type-only import of it is not where TypeScript knows the module",
-  run: expectEachGrantedCaseReportsOnce(
-    "src",
-    RESTRICTED_IMPORT_PATHS.flatMap(({ name: module, importNames }) =>
-      importNames.flatMap((name) => [
-        {
-          code: `import { ${name} } from "${module}";\n\nexport const USED = [${name}];`,
-          allow: [],
-          rules: [RESTRICTED_MEMBER_RULE],
-        },
-        {
-          code: `import { ${name} as alias } from "${module}";\n\nexport const USED = [alias];`,
-          allow: [],
-          rules: [RESTRICTED_MEMBER_RULE],
-        },
-        ...(module.startsWith(BUN_ALIAS_PROTOCOL)
-          ? []
-          : [
-              {
-                code: `import type { ${name} } from "${module}";\n\nexport const read = (reader: typeof ${name}) => reader;`,
-                allow: [],
-                rules: [],
-              },
-            ]),
-      ]),
-    ),
-  ),
-});
-
-const reExportCases = [
-  ['export * from "node:path";', "export * from node:path"],
-  ['export type * from "bun:test";', "export * from bun:test"],
-  ['export * as namespace from "effect/testing";', "export * as namespace from effect/testing"],
-  ['export { spawn } from "node:child_process";', "export from node:child_process"],
-  ['export type { expect } from "bun:test";', "export from bun:test"],
-  ['export { mock } from "effect/Layer";', "export from effect/Layer"],
-].map(
-  ([code = "", reExport = ""]) =>
-    [code, [`sshkeda(no-re-exports): ${reExport} re-exports another module`]] as const,
-);
-
-export const reExportsOfEveryBannedModule = Task.make({
-  name: "a re-export of a module or a name that a rule bans, export *, export * as, export { x } or their type-only forms, is reported once, by no-re-exports",
-  run: expectEachCaseReports("src", reExportCases),
-});
-
-export const reExportsInFilesGrantedEverything = Task.make({
-  name: "a file granted every permission still gets the one no-re-exports report for each re-export of a banned module or name",
-  run: expectEachCaseReports("src", reExportCases, GRANTABLE_BAN_NAMES),
 });

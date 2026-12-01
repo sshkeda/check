@@ -1,16 +1,9 @@
 import { defineRule } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+
 export const noTypeDeclarations = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: {
-      typeAlias: "type {{name}} is declared",
-      interface: "interface {{name}} is declared",
-      enum: "enum {{name}} is declared",
-      namespace: "{{keyword}} {{name}} is declared",
-      ambient: "declare {{name}} is declared",
-    },
-  },
+  meta: RULE_REGISTRY.typeDeclarations.meta,
   create(context) {
     return {
       TSTypeAliasDeclaration(node) {

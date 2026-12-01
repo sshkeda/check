@@ -1,6 +1,7 @@
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 import { Array as Arrays, Option } from "effect";
 
+import { isForeignPipeCall } from "./read-typed-lint-evidence.ts";
 import {
   constantValue,
   effectOperation,
@@ -25,10 +26,11 @@ export const stepOf = (step: ESTree.Node, sourceCode: SourceCode) => {
 const stepsOf = (steps: readonly ESTree.Node[], sourceCode: SourceCode) =>
   steps.map((step) => stepOf(step, sourceCode));
 
-const isPipeMethodCall = (call: ESTree.Node | null | undefined) =>
+const isPipeMethodCall = (call: ESTree.Node | null | undefined, sourceCode: SourceCode) =>
   call?.type === "CallExpression" &&
   call.callee.type === "MemberExpression" &&
-  memberName(call.callee) === PIPE;
+  memberName(call.callee) === PIPE &&
+  !isForeignPipeCall(call, sourceCode);
 
 export const stepsAppliedTo = (
   effect: ESTree.Node,
@@ -48,7 +50,7 @@ export const stepsAppliedTo = (
     parent.object === effect &&
     call?.type === "CallExpression" &&
     call.callee === parent &&
-    isPipeMethodCall(call);
+    isPipeMethodCall(call, sourceCode);
   if (isPipeMethod) {
     return [...stepsOf(call.arguments, sourceCode), ...stepsAppliedTo(call, sourceCode)];
   }
@@ -90,7 +92,8 @@ export const stepsAfter = (step: ESTree.Node, sourceCode: SourceCode) => {
     return [];
   }
   const isPipeStep =
-    isPipeMethodCall(parent) || (position > 0 && isPipeFunction(parent.callee, sourceCode));
+    isPipeMethodCall(parent, sourceCode) ||
+    (position > 0 && isPipeFunction(parent.callee, sourceCode));
   return isPipeStep
     ? [
         ...stepsOf(parent.arguments.slice(position + 1), sourceCode),

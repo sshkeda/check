@@ -1,21 +1,17 @@
+import { importsBan, RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+import type { everyBanOf, moduleBan } from "../lib/rule-registry/index.ts";
 import {
   equivalentModuleSpecifiers,
   MODULE_PATTERN_WILDCARD,
   moduleOfGlobalObject,
-  importsBan,
 } from "../shared/bans-each-permission-lifts.ts";
-import type { everyBanOf, moduleBan } from "../shared/bans-each-permission-lifts.ts";
-import {
-  NODE_BUILTIN_RULES,
-  nodeBuiltinNameOf,
-} from "../shared/lint-rule-messages-and-patterns.ts";
+import { nodeBuiltinNameOf } from "../shared/normalize-node-builtin-module-specifiers.ts";
 
 export const bansByKind = (bans: readonly ReturnType<typeof everyBanOf>[number][]) => ({
   module: bans.flatMap((ban) => (ban.kind === "module" ? [ban] : [])),
   imports: bans.flatMap((ban) => (ban.kind === "imports" ? [ban] : [])),
   globalMembers: bans.flatMap((ban) => (ban.kind === "global-members" ? [ban] : [])),
   effectMembers: bans.flatMap((ban) => (ban.kind === "effect-members" ? [ban] : [])),
-  memberNames: bans.flatMap((ban) => (ban.kind === "member-names" ? [ban] : [])),
   dynamicImport: bans.flatMap((ban) => (ban.kind === "dynamic-import" ? [ban] : [])),
   createdRequire: bans.flatMap((ban) => (ban.kind === "created-require" ? [ban] : [])),
 });
@@ -64,7 +60,7 @@ export const moduleBansMatcher = (moduleBans: readonly ReturnType<typeof moduleB
 };
 
 const MODULES_NODE_BUILTIN_RULES_BAN: ReadonlySet<string> = new Set(
-  Object.values(NODE_BUILTIN_RULES).flatMap(({ modules }) => modules),
+  RULE_REGISTRY.nodeBuiltins.flatMap(({ modules }) => modules),
 );
 
 export const isBannedByANodeBuiltinRule = (specifier: string) =>

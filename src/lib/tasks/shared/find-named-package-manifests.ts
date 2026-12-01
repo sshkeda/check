@@ -1,9 +1,9 @@
 import { flow, Option, Result, Schema } from "effect";
 import type { ResolveResult } from "oxc-resolver";
 
+import { PACKAGE_MANIFEST_FILE } from "../../../shared/config-file-names.ts";
 import { directoryHolding, isWithin } from "../../../shared/match-file-names-and-path-prefixes.ts";
 
-export const PACKAGE_MANIFEST_FILE = "package.json";
 const LINE_BREAKS = /\s*\n\s*/gu;
 const RELATIVE_REQUEST = /^\.\.?(?:\/|$)/u;
 const SKIPPED_SEGMENTS: ReadonlySet<string> = new Set(["", "."]);
@@ -37,11 +37,9 @@ export const enclosingPackageManifestsOf = (directory: string, projectDirectory:
   );
 };
 
-export const namedPackageManifestIn = (bytes: Uint8Array) =>
+export const packageManifestIn = (bytes: Uint8Array) =>
   Schema.decodeResult(PACKAGE_MANIFEST)(new TextDecoder().decode(bytes)).pipe(
-    Result.map(({ name, exports }) =>
-      name === undefined ? Option.none() : Option.some({ name, hasExports: exports !== undefined }),
-    ),
+    Result.map(({ name, exports }) => ({ name, hasExports: exports !== undefined })),
     Result.mapError((issue) => issue.message.replaceAll(LINE_BREAKS, " ")),
   );
 

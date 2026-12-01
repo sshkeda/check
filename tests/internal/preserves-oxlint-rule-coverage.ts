@@ -3,264 +3,172 @@ import { expect } from "bun:test";
 import { Task } from "@sshkeda/task";
 import { Effect, FileSystem, Path } from "effect";
 
+import { checkOutput, STRICT_COMPILER_OPTIONS } from "../shared/check-output.ts";
 import {
-  checkUnsafeEnumAssignmentsIn,
-  checkUnsafeEnumAssignmentsWith,
-} from "../../src/lib/tasks/lib/lint-with-oxlint/internal/check-unsafe-enum-assignments.ts";
-import {
-  EnumLintFailed,
-  tsgolintRuleMessages,
-} from "../../src/lib/tasks/lib/lint-with-oxlint/internal/read-tsgolint-rule-messages.ts";
-import { encodeJson } from "../../src/lib/tasks/shared/encode-compact-json.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import {
-  makeProject as makeProjectWith,
-  writtenFiles,
+  encodeFixtureJson,
+  makeProject,
   stagedCheckModule,
+  writtenFiles,
 } from "../shared/checked-project.ts";
-import { failureAsValue } from "../shared/failure-as-value.ts";
-import { ruleTestWith } from "../shared/rule-test.ts";
-import { runTaskFile, traceFileOf } from "../shared/run-task-files.ts";
-
-const ruleTest = ruleTestWith(({ reported, expected }) => {
-  expect(reported).toMatchObject(expected);
-});
-
-const makeProject = makeProjectWith.bind(undefined, REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT);
-
-const COMPATIBILITY_VIOLATIONS = 2;
+import { nestedCheckFiles } from "../shared/nested-check-files.ts";
 
 const UNSORTED_UNIONS = 400;
+const TYPE_NAME_PREFIX_COLUMN = 22;
 
-const LINT_TASK = stagedCheckModule("src/lib/tasks/lib/lint-with-oxlint/index.ts");
+const TYPE_SORTING_CASES = [
+  "type Choice = number | string;",
+  "type Choice = A2 | A10;",
+  "type Choice = A | a;",
+  "type Choice = A | number | undefined;",
+  "type Both = A & Z;",
+  "type Choice = (string | number);",
+  "type Choice = (Z) | A;",
+  "type Choice = A10 | A2;",
+  "type Choice = a | A;",
+  "type Choice = undefined | number | A;",
+  "type Both = Z & A;",
+] as const;
 
-const OWNER_RUNS_EVERYONE_READS = 0o755;
-
-const lintOutputOf = (files: Readonly<Record<string, string>>) =>
-  Effect.gen(function* () {
-    const { directory, taskStateDirectory } = yield* makeProject(files);
-    yield* writtenFiles(directory, {
-      "run.ts": `import { oxlint } from ${yield* encodeJson(LINT_TASK)};\nexport default oxlint;\n`,
-      ".gitignore": "node_modules\nrun.ts\n",
-    });
-    return yield* runTaskFile("bun run.ts", { cwd: directory, taskStateDirectory }).pipe(
-      Effect.catchTag("CommandFailed", (failure) =>
-        Effect.succeed(`${failure.standardOutput}${failure.standardError}`),
-      ),
-    );
-  });
-
-const reportedErrorsOfAFakeTsgolint = (script: string) =>
-  Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const directory = yield* fileSystem.makeTempDirectoryScoped();
-    const binary = path.join(directory, "tsgolint");
-    yield* fileSystem.writeFileString(binary, `#!/bin/sh\ncat > /dev/null\n${script}\n`);
-    yield* fileSystem.chmod(binary, OWNER_RUNS_EVERYONE_READS);
-    const failure = yield* checkUnsafeEnumAssignmentsWith(binary, directory, []).pipe(
-      failureAsValue,
-    );
-    return failure.reportedErrors;
-  });
+const NUMBER_WIDTH = 2;
 
 export const preservesEnumAssignmentsAndTypeSorting = Task.make({
-  name: "standalone lint preserves unsafe enum assignment and type sorting messages, and accepts enum members and sorted unions",
-  run: Effect.scoped(
-    Effect.gen(function* () {
-      const output = yield* lintOutputOf({
-        "src/unsafe.ts": [
-          "enum Mode { First }",
-          "export const MODE: Mode = 0;",
-          "export const choose = (value: string | number) => value;",
-          "",
-        ].join("\n"),
-        "src/safe.ts": [
-          "enum Mode { First }",
-          "export const MODE: Mode = Mode.First;",
-          "export const choose = (value: number | string) => value;",
-          "",
-        ].join("\n"),
-      });
-      expect(output).toContain(
-        ": typescript(no-unsafe-enum-assignment): The value assigned here does not have a shared enum type with the expected enum 'Mode'.",
-      );
-      expect(output).toMatch(
-        /: sshkeda\(no-unsorted-type-constituents\): Union type constituents must be sorted$/mu,
-      );
-      const compatibilityReports = output
-        .split("\n")
-        .filter(
-          (line) =>
-            line.startsWith("error: ") &&
-            (line.includes(": typescript(no-unsafe-enum-assignment): ") ||
-              line.includes(": sshkeda(no-unsorted-type-constituents): ")),
-        );
-      expect(compatibilityReports).toHaveLength(COMPATIBILITY_VIOLATIONS);
-      expect(compatibilityReports.join("\n")).not.toContain("src/safe.ts:");
-      expect(output).not.toContain("EnumLintFailed");
-      expect(output).toMatch(/^error: \[oxlint\] ToolExited: oxlint exited with code 1$/mu);
-      expect(output).toMatch(
-        /^error: \[oxlint\] ToolReportedViolations: tsgolint reported 1 violation and exited with code 0$/mu,
-      );
-    }),
-  ),
-});
-
-export const readsAnOxlintReportLargerThanAPipeBuffer = Task.make({
-  name: "an oxlint report larger than 64 KB decodes and reports every finding",
-  run: Effect.scoped(
-    Effect.gen(function* () {
-      const output = yield* lintOutputOf({
+  name: "Check reports unsafe enum assignments and unsorted types, including every finding in a report larger than a pipe buffer",
+  run: Effect.gen(function* () {
+    const { status, tasks, diagnostics } = yield* checkOutput({
+      selectors: ["oxlint"],
+      files: {
+        "src/unsafe.ts": `enum Mode { First }
+export const MODE: Mode = 0;
+export const choose = (value: string | number) => value;
+`,
+        "src/safe.ts": `enum Mode { First }
+export const MODE: Mode = Mode.First;
+export const choose = (value: number | string) => value;
+`,
+        ...Object.fromEntries(
+          TYPE_SORTING_CASES.map((code, index) => [
+            `src/sorting/case-${String(index + 1).padStart(NUMBER_WIDTH, "0")}.ts`,
+            `export ${code}\n`,
+          ]),
+        ),
         "src/unsorted.ts": Array.from(
           { length: UNSORTED_UNIONS },
           (_entry, index) => `export type Choice${index} = string | number;`,
         ).join("\n"),
-      });
-      expect(output).not.toContain("ToolReportUndecodable");
-      expect(
-        output
-          .split("\n")
-          .filter(
-            (line) =>
-              line.startsWith("error: ") &&
-              line.includes(": sshkeda(no-unsorted-type-constituents): "),
-          ),
-      ).toHaveLength(UNSORTED_UNIONS);
-    }),
-  ),
-});
-
-const spanTimesIn = (trace: string, name: string) => {
-  const times = new RegExp(
-    `"name":"${name}","kind":\\d+,"startTimeUnixNano":"(?<start>\\d+)","endTimeUnixNano":"(?<end>\\d+)"`,
-    "u",
-  ).exec(trace)?.groups;
-  return { start: BigInt(times?.["start"] ?? "0"), end: BigInt(times?.["end"] ?? "0") };
-};
-
-export const runsOxlintAndTheEnumCheckTogether = Task.make({
-  name: "oxlint and the unsafe enum assignment check run at the same time, so the enum check doesn't wait for oxlint",
-  run: Effect.scoped(
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const output = yield* lintOutputOf({
-        "src/index.ts": "export const MODE = 0;\n",
-      });
-      const trace = yield* fileSystem.readFileString(traceFileOf(output));
-      const lintRules = spanTimesIn(trace, "lint-rules");
-      const enumCheck = spanTimesIn(trace, "unsafe-enum-assignments");
-      expect(lintRules.end).toBeGreaterThan(lintRules.start);
-      expect(enumCheck.start).toBeLessThan(lintRules.end);
-      expect(lintRules.start).toBeLessThan(enumCheck.end);
-    }),
-  ),
-});
-
-export const namesTsgolintWithTheViolationsItReports = Task.make({
-  name: "unsafe enum assignments end with a line that names tsgolint and its real exit code, not an oxlint exit",
-  run: Effect.scoped(
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const directory = yield* fileSystem.makeTempDirectoryScoped();
-      yield* writtenFiles(directory, {
-        "tsconfig.json": yield* encodeJson({ compilerOptions: { strict: true }, files: ["a.ts"] }),
-        "a.ts": "enum Mode { First }\nexport const MODE: Mode = 0;\n",
-      });
-      const failure = yield* checkUnsafeEnumAssignmentsIn(directory, ["a.ts"]).pipe(failureAsValue);
-      expect(failure.reportedErrors).toEqual([
-        {
-          tag: "typescript(no-unsafe-enum-assignment)",
-          location: "a.ts:2:14",
-          message:
-            "The value assigned here does not have a shared enum type with the expected enum 'Mode'.",
-        },
-        {
-          tag: "ToolReportedViolations",
-          message: "tsgolint reported 1 violation and exited with code 0",
-        },
-      ]);
-    }),
-  ),
-});
-
-export const namesTsgolintAndItsExitCode = Task.make({
-  name: "a tsgolint that exits with a nonzero code is reported with that code and its standard error",
-  run: Effect.scoped(
-    Effect.gen(function* () {
-      expect(yield* reportedErrorsOfAFakeTsgolint("echo broken >&2\nexit 3")).toEqual([
-        { tag: "ToolExited", message: "tsgolint exited with code 3\nbroken" },
-      ]);
-    }),
-  ),
-});
-
-export const namesTheSignalThatStoppedTsgolint = Task.make({
-  name: "a tsgolint stopped by a signal is reported with that signal",
-  run: Effect.scoped(
-    Effect.gen(function* () {
-      expect(yield* reportedErrorsOfAFakeTsgolint("kill -9 $$")).toEqual([
-        { tag: "ToolStoppedBySignal", message: "tsgolint was stopped by signal SIGKILL" },
-      ]);
-    }),
-  ),
-});
-
-export const refusesATruncatedEnumReport = Task.make({
-  name: "a truncated enum backend report fails instead of silently dropping its findings",
-  run: Effect.sync(() => {
-    const header = Buffer.from([1, 0, 0, 0, 1]);
-    expect(() => tsgolintRuleMessages(header)).toThrow("truncated message body");
+      },
+    });
+    expect({
+      status,
+      tasks,
+      diagnostics: diagnostics.filter((line) =>
+        /ToolExited: oxlint|ToolReportedViolations|ToolReportUndecodable|EnumLintFailed|(?:no-unsafe-enum-assignment|no-unsorted-type-constituents)\)/u.test(
+          line,
+        ),
+      ),
+    }).toEqual({
+      status: 1,
+      tasks: {
+        "lint-config": "passed",
+        oxlint: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+      },
+      diagnostics: [
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] src/sorting/case-06.ts:1:23: sshkeda(no-unsorted-type-constituents): Union type Choice constituents must be sorted",
+        "error: [oxlint] src/sorting/case-07.ts:1:22: sshkeda(no-unsorted-type-constituents): Union type Choice constituents must be sorted",
+        "error: [oxlint] src/sorting/case-08.ts:1:22: sshkeda(no-unsorted-type-constituents): Union type Choice constituents must be sorted",
+        "error: [oxlint] src/sorting/case-09.ts:1:22: sshkeda(no-unsorted-type-constituents): Union type Choice constituents must be sorted",
+        "error: [oxlint] src/sorting/case-10.ts:1:22: sshkeda(no-unsorted-type-constituents): Union type Choice constituents must be sorted",
+        "error: [oxlint] src/sorting/case-11.ts:1:20: sshkeda(no-unsorted-type-constituents): Intersection type Both constituents must be sorted",
+        "error: [oxlint] src/unsafe.ts:3:31: sshkeda(no-unsorted-type-constituents): Union type constituents must be sorted",
+        ...Array.from(
+          { length: UNSORTED_UNIONS },
+          (_entry, index) =>
+            `error: [oxlint] src/unsorted.ts:${index + 1}:${TYPE_NAME_PREFIX_COLUMN + String(index).length}: sshkeda(no-unsorted-type-constituents): Union type Choice${index} constituents must be sorted`,
+        ),
+        "error: [oxlint] src/unsafe.ts:2:14: typescript(no-unsafe-enum-assignment): The value assigned here does not have a shared enum type with the expected enum 'Mode'.",
+        "error: [oxlint] ToolReportedViolations: tsgolint reported 1 violation and exited with code 0",
+      ],
+    });
   }),
 });
 
-export const namesMalformedEnumReports = Task.make({
-  name: "malformed enum backend errors and diagnostics fail with EnumLintFailed",
-  run: Effect.sync(() => {
-    const body = Buffer.from("{}");
-    for (const kind of [0, 1]) {
-      const header = Buffer.from([0, 0, 0, 0, kind]);
-      header.writeUInt32LE(body.length, 0);
-      expect(() => tsgolintRuleMessages(Buffer.concat([header, body]))).toThrow(EnumLintFailed);
-    }
-  }),
-});
+const OWNER_RUNS_EVERYONE_READS = 0o755;
 
-export const preservesTypeSortingDefaults = Task.make({
-  name: "type sorting preserves numeric and case ordering, group ordering, intersections and named parenthesized unions",
-  run: ruleTest("no-unsorted-type-constituents", {
-    valid: [
-      "type Choice = number | string;",
-      "type Choice = A2 | A10;",
-      "type Choice = A | a;",
-      "type Choice = A | number | undefined;",
-      "type Both = A & Z;",
-    ],
-    invalid: [
+const ENUM_BACKEND = `#!/bin/sh
+input=$(cat)
+case "$input" in
+  */cases/nonzero/*) echo broken >&2; exit 3 ;;
+  */cases/signal/*) kill -9 "$$" ;;
+  */cases/signal-after-detail/*) echo "backend fatal detail" >&2; kill -9 "$$" ;;
+  */cases/signal-after-report/*) printf '\\002\\000\\000\\000\\001{}'; kill -9 "$$" ;;
+  */cases/truncated/*) printf '\\001\\000\\000\\000\\001' ;;
+  */cases/malformed-error/*) printf '\\002\\000\\000\\000\\000{}' ;;
+  */cases/malformed-diagnostic/*) printf '\\002\\000\\000\\000\\001{}' ;;
+esac
+`;
+
+export const reportsEnumBackendFailures = Task.make({
+  name: "Check prints an enum backend's exit code and stderr, signal with stderr, and malformed or truncated protocol reports",
+  run: Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const source = { "src/index.ts": "export const VALUE = 1;\n" };
+    const project = yield* makeProject(
+      STRICT_COMPILER_OPTIONS,
       {
-        code: "type Choice = (string | number);",
-        errors: [{ messageId: "notSortedNamed", data: { type: "Union", name: "Choice" } }],
+        ".gitignore": "node_modules\noxlint.config.ts\n",
+        "main.ts": "export const MAIN = 1;\n",
+        ...nestedCheckFiles("nonzero", source),
+        ...nestedCheckFiles("signal", source),
+        ...nestedCheckFiles("signal-after-detail", source),
+        ...nestedCheckFiles("signal-after-report", source),
+        ...nestedCheckFiles("truncated", source),
+        ...nestedCheckFiles("malformed-error", source),
+        ...nestedCheckFiles("malformed-diagnostic", source),
       },
-      {
-        code: "type Choice = (Z) | A;",
-        errors: [{ messageId: "notSortedNamed", data: { type: "Union", name: "Choice" } }],
+      undefined,
+      { include: ["main.ts"] },
+    );
+    const installation = path.join(project.directory, "node_modules", "check-with-fixture-tools");
+    const staged = yield* path.fromFileUrl(stagedCheckModule(new URL("../../", import.meta.url)));
+    yield* fileSystem.copy(staged, installation);
+    const tools = path.join(installation, "node_modules");
+    const platform = `@oxlint-tsgolint/${process.platform}-${process.arch}`;
+    const executable = process.platform === "win32" ? "tsgolint.exe" : "tsgolint";
+    const backend = `${platform}/${executable}`;
+    yield* writtenFiles(tools, {
+      "oxlint/package.json": { name: "oxlint", type: "module", bin: "cli.js" },
+      "oxlint/cli.js": "process.exit(0);\n",
+      "oxlint-tsgolint/package.json": { name: "oxlint-tsgolint", bin: { tsgolint: "cli.js" } },
+      [`${platform}/package.json`]: { name: platform },
+      [backend]: ENUM_BACKEND,
+    });
+    yield* fileSystem.chmod(path.join(tools, backend), OWNER_RUNS_EVERYONE_READS);
+    const command = `bun ${yield* encodeFixtureJson(path.join(installation, "scripts/check.ts"))}`;
+    const output = yield* checkOutput({ ...project, command, selectors: ["oxlint"] });
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "lint-config": "passed",
+        oxlint: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
       },
-      {
-        code: "type Choice = A10 | A2;",
-        errors: [{ messageId: "notSortedNamed", data: { type: "Union", name: "Choice" } }],
-      },
-      {
-        code: "type Choice = a | A;",
-        errors: [{ messageId: "notSortedNamed", data: { type: "Union", name: "Choice" } }],
-      },
-      {
-        code: "type Choice = undefined | number | A;",
-        errors: [{ messageId: "notSortedNamed", data: { type: "Union", name: "Choice" } }],
-      },
-      {
-        code: "type Both = Z & A;",
-        errors: [{ messageId: "notSortedNamed", data: { type: "Intersection", name: "Both" } }],
-      },
-    ],
-  }),
+      diagnostics: [
+        "error: [oxlint] cases/malformed-diagnostic: EnumLintFailed: no-unsafe-enum-assignment failed: Missing key",
+        'error: [oxlint]   at ["kind"]',
+        "error: [oxlint] cases/malformed-error: EnumLintFailed: no-unsafe-enum-assignment failed: Missing key",
+        'error: [oxlint]   at ["error"]',
+        "error: [oxlint] cases/nonzero: ToolExited: tsgolint exited with code 3",
+        "error: [oxlint] broken",
+        "error: [oxlint] cases/signal: ToolStoppedBySignal: tsgolint was stopped by signal SIGKILL",
+        "error: [oxlint] cases/signal-after-detail: ToolStoppedBySignal: tsgolint was stopped by signal SIGKILL",
+        "error: [oxlint] backend fatal detail",
+        "error: [oxlint] cases/signal-after-report: ToolStoppedBySignal: tsgolint was stopped by signal SIGKILL",
+        "error: [oxlint] cases/truncated: EnumLintFailed: no-unsafe-enum-assignment failed: truncated message body",
+      ],
+    });
+  }).pipe(Effect.scoped),
 });

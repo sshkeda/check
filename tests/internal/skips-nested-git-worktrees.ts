@@ -1,122 +1,59 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Effect, FileSystem, Path } from "effect";
+import { Effect } from "effect";
 
-import { listedPackageFiles } from "../../src/lib/tasks/shared/list-package-files.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
 import {
-  theCheckCommand,
-  FORMAT_CONFIG_TEXT,
-  linkNodeModulesWithCheck,
-  writtenFiles,
-} from "../shared/checked-project.ts";
-import { encodeIndentedJson } from "../shared/indented-json.ts";
-import { runTaskFile } from "../shared/run-task-files.ts";
+  checkOutput,
+  checkOutputWithTranscript,
+  FULL_CHECK_PASSED,
+} from "../shared/check-output.ts";
+import { committedWorktreeProject } from "../shared/worktree-project.ts";
 
-const COMMIT_ARGUMENTS = [
-  "-c",
-  "user.name=check",
-  "-c",
-  "user.email=check@example.com",
-  "commit",
-  "--quiet",
-  "--message",
-  "initial",
-] as const;
-
-const WORKTREE_DIRECTORY = ".claude/worktrees/one";
-
-const PRINTED_VIOLATION =
-  "error: [layout] src/Bad_Name.ts: NotKebabCase: Bad_Name.ts is not kebab-case";
-
-const TOOL_FILES = {
-  "oxlint.config.ts":
-    'import { lintConfig } from "@sshkeda/check";\n\nexport default lintConfig({ "src/images.bin": { allow: ["hasAnUnlistedFileType"] } });\n',
-  "oxfmt.config.ts": FORMAT_CONFIG_TEXT,
-};
-
-const committedProject = Effect.gen(function* () {
-  const fileSystem = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const root = yield* fileSystem.realPath(yield* fileSystem.makeTempDirectoryScoped());
-  yield* linkNodeModulesWithCheck(root);
-  yield* writtenFiles(root, {
-    ...TOOL_FILES,
-    "package.json": `${yield* encodeIndentedJson({ name: "checked", type: "module", main: "./src/index.ts" })}\n`,
-    "tsconfig.json": `${yield* encodeIndentedJson({
-      compilerOptions: {
-        strict: true,
-        module: "Preserve",
-        moduleResolution: "Bundler",
-        noEmit: true,
-        skipLibCheck: true,
-        types: ["bun"],
-        ...REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT,
-      },
-      include: ["src/**/*.ts"],
-    })}\n`,
-    ".gitignore": "node_modules\noxlint.config.ts\noxfmt.config.ts\n",
-    "src/index.ts": "export const ROOT = 1;\n",
-  });
-  yield* fileSystem.makeDirectory(path.join(root, "empty"));
-  yield* fileSystem.symlink("../empty", path.join(root, "src/images.bin"));
-  yield* fileSystem.symlink("../missing", path.join(root, "src/dangling.bin"));
-  yield* Task.exec("git", ["init", "--quiet"], { cwd: root });
-  yield* Task.exec("bun", ["fmt", "."], { cwd: root });
-  yield* Task.exec("git", ["add", "--all"], { cwd: root });
-  yield* Task.exec("git", [...COMMIT_ARGUMENTS], { cwd: root });
-  const worktree = path.join(root, WORKTREE_DIRECTORY);
-  yield* Task.exec("git", ["worktree", "add", "--quiet", "--detach", WORKTREE_DIRECTORY], {
-    cwd: root,
-  });
-  yield* linkNodeModulesWithCheck(worktree);
-  yield* writtenFiles(worktree, {
-    ...TOOL_FILES,
-    "src/Bad_Name.ts": "export const BAD = 1;\n",
-  });
-  return { root, worktree, taskStateDirectory: yield* fileSystem.makeTempDirectoryScoped() };
-});
-
-const printedCheckAt = (directory: string, taskStateDirectory: string) =>
-  theCheckCommand.pipe(
-    Effect.flatMap((checkCommand) =>
-      runTaskFile(checkCommand, { cwd: directory, taskStateDirectory }),
-    ),
-    Effect.catchTag("CommandFailed", (failure) =>
-      Effect.succeed(`${failure.standardOutput}${failure.standardError}`),
-    ),
-  );
-
-export const nestedGitWorktreeIsNeitherAFileNorAPackage = Task.make({
-  name: "check run from the root of a checkout that holds a git worktree of itself under .claude/worktrees neither lists that worktree as a file nor checks it as a nested package, so a violation only the worktree holds is not reported and the root passes",
+export const checksAWorktreeOnlyWhenStartedInsideIt = Task.make({
+  name: "check ignores a worktree nested in its checkout and reports its violations relative to the worktree when started inside it",
   run: Effect.gen(function* () {
-    const { root, taskStateDirectory } = yield* committedProject;
-    const printed = yield* printedCheckAt(root, taskStateDirectory);
+    const { root, worktree, taskStateDirectory } = yield* committedWorktreeProject;
+    const { printed, ...outer } = yield* checkOutputWithTranscript({
+      directory: root,
+      taskStateDirectory,
+    });
+    expect(outer).toEqual(FULL_CHECK_PASSED);
     expect(printed).not.toContain("worktrees");
     expect(printed).not.toContain("Bad_Name");
-    expect(printed).not.toMatch(/^error: /mu);
-    expect(printed).toContain("passed: ");
-  }).pipe(Effect.scoped),
-});
-
-export const trackedSymbolicLinksStayListedWhateverTheyPointAt = Task.make({
-  name: "the listed files of a package drop a nested git worktree's directory but keep a tracked symbolic link that points at a directory, so a grant on it is accepted, and drop one whose target is gone",
-  run: Effect.gen(function* () {
-    const { root } = yield* committedProject;
-    const { packageFiles, nestedPackageDirectories } = yield* listedPackageFiles(root, []);
-    expect(packageFiles).toContain("src/images.bin");
-    expect(packageFiles).not.toContain("src/dangling.bin");
-    expect(packageFiles.some((file) => file.startsWith(".claude"))).toBe(false);
-    expect(nestedPackageDirectories).toEqual([]);
-  }).pipe(Effect.scoped),
-});
-
-export const gitWorktreeIsCheckedWhenCheckRunsInsideIt = Task.make({
-  name: "check run from inside a git worktree checks that worktree as its own project and reports its violation with a path from the worktree",
-  run: Effect.gen(function* () {
-    const { worktree, taskStateDirectory } = yield* committedProject;
-    const printed = yield* printedCheckAt(worktree, taskStateDirectory);
-    expect(printed).toContain(PRINTED_VIOLATION);
+    const inner = yield* checkOutput({
+      directory: worktree,
+      taskStateDirectory,
+      groupDiagnosticsByTask: true,
+    });
+    expect(inner).toEqual({
+      status: 1,
+      tasks: {
+        check: "failed",
+        "start-directory": "passed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "typed-checks": "failed",
+        formatting: "passed",
+        layout: "failed",
+        "file-types": "passed",
+        "duplicate-functions": "passed",
+        "format-inputs": "passed",
+        "bun-fmt": "passed",
+        "formatter-files": "passed",
+        "type-check": "passed",
+        oxlint: "passed",
+        "effect-tsgo": "passed",
+        directives: "passed",
+        "checker-queries": "failed",
+        "linted-files-type-checked": "passed",
+      },
+      diagnostics: [
+        "error: [checker-queries] src/Bad_Name.ts:1: export-placement UnusedExport: export BAD is used by nothing",
+        "error: [layout] src/Bad_Name.ts: NotKebabCase: Bad_Name.ts is not kebab-case",
+        "error: [layout] src/Bad_Name.ts: SourceOutsideInternalOrShared: is a non-index source file outside internal/ or shared/",
+        "error: [layout] oxlint.config.ts: GrantedPathMissing: src/images.bin is listed but is not a repository file or directory",
+      ],
+    });
   }).pipe(Effect.scoped),
 });

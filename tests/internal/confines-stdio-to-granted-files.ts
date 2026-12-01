@@ -1,23 +1,10 @@
 import { expect } from "bun:test";
 
 import { Task } from "@sshkeda/task";
-import { Effect, Array as Arrays, flow } from "effect";
+import { Effect } from "effect";
 
-import { findUngrantedStdioUses } from "../../src/lib/tasks/lib/confine-stdio-to-granted-files/internal/find-ungranted-stdio-uses.ts";
-import { REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT } from "../../src/lib/tasks/shared/project-config-and-tool-errors.ts";
-import { ProjectQueryCachesLive } from "../../src/lib/tasks/shared/provide-project-query-caches.ts";
-import { openTypeScriptProjects } from "../../src/lib/tasks/shared/query-the-typescript-project.ts";
-import { formattedError, printableError } from "../../src/shared/format-reported-failures.ts";
-import { makeProject as makeProjectWith } from "../shared/checked-project.ts";
-import { ruleTestWith } from "../shared/rule-test.ts";
-
-const ruleTest = ruleTestWith(({ reported, expected }) => {
-  expect(reported).toMatchObject(expected);
-});
-
-const makeProject = makeProjectWith.bind(undefined, REQUIRED_VALUES_OF_OPTIONS_OFF_BY_DEFAULT);
-
-const taggedViolations = Arrays.map(flow(printableError, formattedError));
+import { checkOutput, isOxlintRuleDiagnostic } from "../shared/check-output.ts";
+import { encodeFixtureJson, lintConfigSource } from "../shared/checked-project.ts";
 
 const READS_ARGUMENTS = `import { Effect, Stdio } from "effect";
 export const program = Effect.gen(function* () {
@@ -126,24 +113,6 @@ export const inputOf = ({ ["stdin"]: input }: Stdio.Stdio) => input;
   "console.ts": WRITES_TO_THE_TERMINAL,
 };
 
-const stdioUses = (sources: Readonly<Record<string, string>>) =>
-  makeProject(
-    sources,
-    'lintConfig({ "config.ts": { allow: ["readsConfig"] }, "console.ts": { allow: ["writesToTheTerminal"] }, "config-writes.ts": { allow: ["readsConfig"] } })',
-  ).pipe(
-    Effect.flatMap(({ tsconfigFile }) =>
-      findUngrantedStdioUses(tsconfigFile, openTypeScriptProjects(tsconfigFile)),
-    ),
-    Effect.as(new Array<string>()),
-    Effect.catchTag("StdioUsesRefused", (failure) =>
-      Effect.succeed(taggedViolations(failure.violations).toSorted()),
-    ),
-    Effect.scoped,
-  );
-
-const unusedGrant = (permission: string) =>
-  `this file is granted ${permission}, but uses nothing ${permission} allows`;
-
 const GRANT_USES = {
   "env.ts": 'export const home = process.env["HOME"];\n',
   "argv.ts": "export const words = process.argv.slice(2);\n",
@@ -217,260 +186,351 @@ const WRITES_TO_THE_TERMINAL_FILES = [
   "extended-stdio.ts",
 ] as const;
 
-const grantUses = makeProject(
-  GRANT_USES,
-  `lintConfig({ ${[
-    ...READS_CONFIG_FILES.map((file) => `"${file}": { allow: ["readsConfig"] }`),
-    ...WRITES_TO_THE_TERMINAL_FILES.map((file) => `"${file}": { allow: ["writesToTheTerminal"] }`),
-    '"both.ts": { allow: ["readsConfig", "writesToTheTerminal"] }',
-  ].join(", ")} })`,
-).pipe(
-  Effect.flatMap(({ tsconfigFile }) =>
-    findUngrantedStdioUses(tsconfigFile, openTypeScriptProjects(tsconfigFile)),
-  ),
-  Effect.as(new Array<string>()),
-  Effect.catchTag("StdioUsesRefused", (failure) =>
-    Effect.succeed(taggedViolations(failure.violations).toSorted()),
-  ),
-  Effect.scoped,
-);
+const TERMINAL_ALLOWED = [
+  'import type { Console } from "effect"; type Sink = Console.Console;',
+  'import { Effect } from "effect"; Effect.log("ready");',
+  'import { Console } from "other"; Console.log("ready");',
+  "process.stdin;",
+  "Bun.stdin;",
+  "const process = { stdout: { write: (line: string) => line } }; process.stdout.write('ready');",
+  'import { stdout } from "./terminal.ts"; stdout.write("ready");',
+] as const;
 
-export const grantsNothingUsesAreReported = Task.make({
-  name: "a file granted readsConfig that reads no process.env, process.argv, Effect Config or Stdio args, or granted writesToTheTerminal that names no Stdio service and reads no stdout or stderr from a Stdio value, is reported once for that permission, while a grant on a file outside the project and every used grant are not, a renamed import, a namespace member, a constant key, a generic reference, an interface heritage, bun:process, a computed key in a type or a type argument and an import in an ambient module included",
-  run: Effect.gen(function* () {
-    expect(yield* grantUses).toEqual([
-      `both.ts: error GrantNothingUses: ${unusedGrant("writesToTheTerminal")}`,
-      `platform.ts: error GrantNothingUses: ${unusedGrant("readsConfig")}`,
-      `typed-config.ts: error GrantNothingUses: ${unusedGrant("readsConfig")}`,
-      `worker-pipes.ts: error GrantNothingUses: ${unusedGrant("writesToTheTerminal")}`,
-    ]);
-  }).pipe(Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const stdioArgumentReadsAreRefused = Task.make({
-  name: "outside files granted readsConfig, files granted writesToTheTerminal included, reading args from a value whose type is Effect's Stdio is refused, by property access, element access or object destructuring, with a literal, constant or generic key, on a union that includes Stdio, including in a Stdio.use or Effect.flatMap callback",
-  run: Effect.gen(function* () {
-    expect(yield* stdioUses(ARGUMENT_READS)).toEqual(
-      [
-        "computed-key.ts:2:29",
-        "console.ts:4:17",
-        "constant-computed-key.ts:3:29",
-        "constant-key.ts:3:54",
-        "destructured.ts:2:29",
-        "direct.ts:4:17",
-        "element.ts:2:54",
-        "flat-mapped.ts:3:70",
-        "generic-key.ts:2:84",
-        "generic.ts:2:79",
-        "parameter.ts:2:54",
-        "quoted-key.ts:2:29",
-        "union.ts:2:97",
-        "used.ts:2:41",
-        "yielded-destructured.ts:3:9",
-      ].map(
-        (location) =>
-          `${location}: error StdioArgumentsReadWithoutGrant: Stdio.args reads configuration`,
-      ),
-    );
-  }).pipe(Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const stdioTerminalWritesAreRefused = Task.make({
-  name: "outside files granted writesToTheTerminal, files granted readsConfig included, reading the stdout or stderr sink from a value whose type is Effect's Stdio is refused, by property access, element access or destructuring, with a literal, constant or generic key",
-  run: Effect.gen(function* () {
-    expect(yield* stdioUses(TERMINAL_WRITES)).toEqual([
-      `config-writes.ts: error GrantNothingUses: ${unusedGrant("readsConfig")}`,
-      ...[
-        "config-writes.ts:4:52 stdout",
-        "config-writes.ts:5:52 stderr",
-        "constant-key-writes.ts:3:51 stdout",
-        "direct-writes.ts:4:52 stdout",
-        "direct-writes.ts:5:52 stderr",
-        "element-writes.ts:2:49 stderr",
-        "generic-key-writes.ts:2:92 stderr",
-        "generic-key-writes.ts:2:92 stdout",
-        "used-writes.ts:2:41 stdout",
-      ].map((entry) => {
-        const [location, member] = entry.split(" ");
-        return `${location}: error StdioTerminalWriteWithoutGrant: Stdio.${member} writes to the terminal`;
-      }),
-    ]);
-  }).pipe(Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const stdioUsesOtherThanArgumentReadsAreAllowed = Task.make({
-  name: "stdin and the isTerminal checks, spreading Stdio into Stdio.make, providing it, args on a type that is not Stdio, args in files granted readsConfig and stdout or stderr in files granted writesToTheTerminal are allowed",
-  run: Effect.gen(function* () {
-    expect(yield* stdioUses(ALLOWED_USES)).toEqual([]);
-  }).pipe(Effect.provide(ProjectQueryCachesLive)),
-});
-
-export const terminalWritesNeedTheConsolePermission = Task.make({
-  name: "no-terminal-writes refuses Effect Console, process.stdout, process.stderr, Bun.stdout and Bun.stderr however they are reached, in every file, even one granted writesToTheTerminal, and leaves type imports, Effect.log, stdin and lookalikes alone",
-  run: ruleTest("no-terminal-writes", {
-    valid: [
-      'import type { Console } from "effect"; type Sink = Console.Console;',
-      'import { Effect } from "effect"; Effect.log("ready");',
-      'import { Console } from "other"; Console.log("ready");',
-      "process.stdin;",
-      "Bun.stdin;",
-      "const process = { stdout: { write: (line: string) => line } }; process.stdout.write('ready');",
-      'import { stdout } from "./terminal.ts"; stdout.write("ready");',
-    ],
-    invalid: [
-      'import { Console } from "effect"; Console.log("ready");',
-      'import { Console as Terminal } from "effect"; Terminal.setConsole;',
-      'import * as Console from "effect/Console"; Console.setConsole;',
-      'import { log } from "effect/Console"; log("ready");',
-      'import * as Effectful from "effect"; Effectful.Console.log("ready");',
-      'import { Console } from "effect"; const { log } = Console;',
-      'import * as Terminal from "effect/Console"; const { log: write } = Terminal;',
-      'process.stdout.write("ready");',
-      'process.stderr.write("failed");',
-      'Bun.stdout.writer().write("ready");',
-      'Bun.write(Bun.stderr, "failed");',
-      "const { stdout } = process; stdout.write('ready');",
-      'import { stderr } from "node:process"; stderr.write("failed");',
-      'import { stdout } from "bun"; stdout.writer();',
-    ].flatMap((code) => [
-      { code, errors: [{ messageId: "bannedEvenWhenGranted" }] },
-      {
-        code,
-        options: [{ bans: "onlyThoseNoGrantLifts" }],
-        errors: [{ messageId: "bannedEvenWhenGranted" }],
-      },
-    ]),
-  }),
-});
+const TERMINAL_REFUSED = [
+  'import { Console } from "effect"; Console.log("ready");',
+  'import { Console as Terminal } from "effect"; Terminal.setConsole;',
+  'import * as Console from "effect/Console"; Console.setConsole;',
+  'import { log } from "effect/Console"; log("ready");',
+  'import * as Effectful from "effect"; Effectful.Console.log("ready");',
+  'import { Console } from "effect"; const { log } = Console;',
+  'import * as Terminal from "effect/Console"; const { log: write } = Terminal;',
+  'process.stdout.write("ready");',
+  'process.stderr.write("failed");',
+  'Bun.stdout.writer().write("ready");',
+  'Bun.write(Bun.stderr, "failed");',
+  "const { stdout } = process; stdout.write('ready');",
+  'import { stderr } from "node:process"; stderr.write("failed");',
+  'import { stdout } from "bun"; stdout.writer();',
+] as const;
 
 const NODE_CONSOLE_NAMES = ["node:console", "console", "bun:console"] as const;
 
-const CONSOLE_REPLACED = [{ console: "replaced" }] as const;
+const NODE_CONSOLE_TYPES = NODE_CONSOLE_NAMES.map(
+  (specifier) => `import type { Console } from "${specifier}"; type Sink = Console;`,
+);
 
-export const nodeConsoleNeedsTheConsoleReplacementGrant = Task.make({
-  name: "no-node-console decides once at each import of node:console under any of its names: only named Console imports pass, and only in a file granted replacesTheConsole, while any other form, a mix with Console or import() included, is reported once in every file however it is used, and a type import is left alone",
-  run: ruleTest("no-node-console", {
-    valid: NODE_CONSOLE_NAMES.flatMap((specifier) => [
-      { code: `import type { Console } from "${specifier}"; type Sink = Console;` },
-      {
-        code: `import { Console } from "${specifier}"; new Console(stream).log("x");`,
-        options: CONSOLE_REPLACED,
-      },
-      {
-        code: `import { Console as Formatter } from "${specifier}"; new Formatter(stream);`,
-        options: CONSOLE_REPLACED,
-      },
-    ]),
-    invalid: [
-      ...NODE_CONSOLE_NAMES.map((specifier) => ({
-        code: `import { Console } from "${specifier}"; new Console(stream).log("x");`,
-        errors: [{ messageId: "outsideTheGrant" }],
-      })),
-      ...NODE_CONSOLE_NAMES.flatMap((specifier) => [
-        `import { Console, log } from "${specifier}"; log("x");`,
-        `import { log } from "${specifier}"; log("x");`,
-        `import terminal from "${specifier}"; terminal.log("x");`,
-        `import * as terminal from "${specifier}"; new terminal.Console(stream);`,
-        `import * as terminal from "${specifier}"; new (terminal satisfies typeof terminal).Console(stream);`,
-        `new terminal.Console(stream); import * as terminal from "${specifier}";`,
-        `import * as terminal from "${specifier}"; const { Console } = terminal;`,
-        `import("${specifier}");`,
-      ]).flatMap((code) => [
-        { code, errors: [{ messageId: "forbiddenForm" }] },
-        { code, options: CONSOLE_REPLACED, errors: [{ messageId: "forbiddenForm" }] },
-      ]),
-    ],
-  }),
-});
+const NODE_CONSOLE_NAMED = NODE_CONSOLE_NAMES.map(
+  (specifier) => `import { Console } from "${specifier}"; new Console(stream).log("x");`,
+);
+
+const NODE_CONSOLE_ALIASED = NODE_CONSOLE_NAMES.map(
+  (specifier) => `import { Console as Formatter } from "${specifier}"; new Formatter(stream);`,
+);
+
+const NODE_CONSOLE_FORBIDDEN = NODE_CONSOLE_NAMES.flatMap((specifier) => [
+  `import { Console, log } from "${specifier}"; log("x");`,
+  `import { log } from "${specifier}"; log("x");`,
+  `import terminal from "${specifier}"; terminal.log("x");`,
+  `import * as terminal from "${specifier}"; new terminal.Console(stream);`,
+  `import * as terminal from "${specifier}"; new (terminal satisfies typeof terminal).Console(stream);`,
+  `new terminal.Console(stream); import * as terminal from "${specifier}";`,
+  `import * as terminal from "${specifier}"; const { Console } = terminal;`,
+  `import("${specifier}");`,
+]);
 
 const STDIO = 'import { Effect, Layer, Stdio, Stream } from "effect";\n';
 
-const usedForMore = (usage: string) => ({
-  message: `${usage} is used for more than reading stdin, args or whether a stream is a terminal`,
-});
+const STDIO_ALLOWED = [
+  `${STDIO}export const input = Stdio.Stdio.use(({ stdin }) => Stream.runDrain(stdin));`,
+  `${STDIO}export const input = Stdio.Stdio.use((stdio) => Stream.runDrain(stdio.stdin));`,
+  `${STDIO}export const program = Effect.gen(function* () { const stdio = yield* Stdio.Stdio; yield* Stream.runDrain(stdio.stdin); return yield* stdio.args; });`,
+  `${STDIO}export const program = Effect.gen(function* () { return (yield* Stdio.Stdio).stdinIsTerminal; });`,
+  `${STDIO}export const program = Effect.gen(function* () { const { args, stdoutIsTerminal } = yield* Stdio.Stdio; return [args, stdoutIsTerminal]; });`,
+  `${STDIO}export const terminal = Effect.map(Stdio.Stdio, (io) => io.stderrIsTerminal);`,
+  `${STDIO}export const commandLine = Effect.flatMap(Stdio.Stdio, ({ args }) => args);`,
+  `${STDIO}export const service = Stdio.make(options);`,
+  `${STDIO}export const program = Stdio.Stdio.pipe(Effect.flatMap((service) => service.args));`,
+  'import { Effect, Stdio, pipe } from "effect"; export const program = pipe(Stdio.Stdio, Effect.flatMap((service) => service.args));',
+  'import { Effect, Stdio } from "effect"; import { pipe } from "effect/Function"; export const program = pipe(Stdio.Stdio, Effect.map(({ stdinIsTerminal }) => stdinIsTerminal), Effect.map(String));',
+  `${STDIO}export const program = Stdio.Stdio.pipe(Effect.map((service) => service.stdin), Effect.flatMap(Stream.runDrain));`,
+  'import type { Stdio } from "effect"; export type Service = Stdio.Stdio;',
+  'import { Stdio } from "other"; export const program = Stdio.Stdio.use(write);',
+];
 
-export const stdioServiceNeedsTheTerminalOutputPermission = Task.make({
-  name: "no-stdio-service refuses the Effect Stdio service yielded, used, mapped, piped, provided, stored or passed anywhere, a structural stand-in for its stdout included, and leaves a direct read of stdin, args or an isTerminal check, through yield*, use, an Effect map or flatMap, or the first step of a pipe, a type and Stdio.make alone",
-  run: ruleTest("no-stdio-service", {
-    valid: [
-      `${STDIO}export const input = Stdio.Stdio.use(({ stdin }) => Stream.runDrain(stdin));`,
-      `${STDIO}export const input = Stdio.Stdio.use((stdio) => Stream.runDrain(stdio.stdin));`,
-      `${STDIO}export const program = Effect.gen(function* () { const stdio = yield* Stdio.Stdio; yield* Stream.runDrain(stdio.stdin); return yield* stdio.args; });`,
-      `${STDIO}export const program = Effect.gen(function* () { return (yield* Stdio.Stdio).stdinIsTerminal; });`,
-      `${STDIO}export const program = Effect.gen(function* () { const { args, stdoutIsTerminal } = yield* Stdio.Stdio; return [args, stdoutIsTerminal]; });`,
-      `${STDIO}export const terminal = Effect.map(Stdio.Stdio, (io) => io.stderrIsTerminal);`,
-      `${STDIO}export const commandLine = Effect.flatMap(Stdio.Stdio, ({ args }) => args);`,
-      `${STDIO}export const service = Stdio.make(options);`,
-      `${STDIO}export const program = Stdio.Stdio.pipe(Effect.flatMap((service) => service.args));`,
-      'import { Effect, Stdio, pipe } from "effect"; export const program = pipe(Stdio.Stdio, Effect.flatMap((service) => service.args));',
-      'import { Effect, Stdio } from "effect"; import { pipe } from "effect/Function"; export const program = pipe(Stdio.Stdio, Effect.map(({ stdinIsTerminal }) => stdinIsTerminal), Effect.map(String));',
-      `${STDIO}export const program = Stdio.Stdio.pipe(Effect.map((service) => service.stdin), Effect.flatMap(Stream.runDrain));`,
-      'import type { Stdio } from "effect"; export type Service = Stdio.Stdio;',
-      'import { Stdio } from "other"; export const program = Stdio.Stdio.use(write);',
-    ],
-    invalid: [
-      ...[
-        `${STDIO}export const program = Stdio.Stdio.pipe(Effect.flatMap(write));`,
-        `${STDIO}export const program = Stdio.Stdio.pipe(Effect.flatMap((service) => Stream.run(Stream.make("hello"), service.stdout())));`,
-        `${STDIO}export const program = Stdio.Stdio.pipe(Effect.flatMap(Stdio.Stdio, (service) => service.args));`,
-        `${STDIO}export const program = Stdio.Stdio.pipe(write);`,
-        `${STDIO}export const program = Stdio.Stdio.pipe();`,
-        'import { Effect, Stdio, pipe } from "effect"; export const program = pipe(Stdio.Stdio, Effect.flatMap(write));',
-        'import { Effect, Stdio, pipe } from "effect"; export const program = pipe(Stdio.Stdio, (service) => service.stdout());',
-        'import { Effect, Stdio } from "effect"; const pipe = (value, step) => step(value); export const program = pipe(Stdio.Stdio, Effect.flatMap((service) => service.args));',
-        `${STDIO}export const program = Stdio.Stdio.pipe(Effect.tap((service) => service.stdoutIsTerminal), Effect.flatMap(write));`,
-        'import { Effect, Stdio, pipe } from "effect"; export const program = pipe(Stdio.Stdio, Effect.tap((service) => service.stdoutIsTerminal), Effect.flatMap(write));',
-        `${STDIO}export const program = Effect.tap(Stdio.Stdio, (service) => service.stdoutIsTerminal).pipe(Effect.flatMap(write));`,
-      ].map((code) => ({ code, errors: [usedForMore("Stdio.Stdio")] })),
-      {
-        code: `${STDIO}const writeOutput = (service: { readonly "stdout": () => ReturnType<Stdio.Stdio["stdout"]> }) => Stream.run(Stream.make("hello"), service.stdout());\nexport const program = Stdio.Stdio.use(writeOutput);`,
-        errors: [usedForMore("Stdio.Stdio")],
+const STDIO_REFUSED = [
+  `${STDIO}export const program = Stdio.Stdio.pipe(Effect.flatMap(write));`,
+  `${STDIO}export const program = Stdio.Stdio.pipe(Effect.flatMap((service) => Stream.run(Stream.make("hello"), service.stdout())));`,
+  `${STDIO}export const program = Stdio.Stdio.pipe(Effect.flatMap(Stdio.Stdio, (service) => service.args));`,
+  `${STDIO}export const program = Stdio.Stdio.pipe(write);`,
+  `${STDIO}export const program = Stdio.Stdio.pipe();`,
+  'import { Effect, Stdio, pipe } from "effect"; export const program = pipe(Stdio.Stdio, Effect.flatMap(write));',
+  'import { Effect, Stdio, pipe } from "effect"; export const program = pipe(Stdio.Stdio, (service) => service.stdout());',
+  'import { Effect, Stdio } from "effect"; const pipe = (value, step) => step(value); export const program = pipe(Stdio.Stdio, Effect.flatMap((service) => service.args));',
+  `${STDIO}export const program = Stdio.Stdio.pipe(Effect.tap((service) => service.stdoutIsTerminal), Effect.flatMap(write));`,
+  'import { Effect, Stdio, pipe } from "effect"; export const program = pipe(Stdio.Stdio, Effect.tap((service) => service.stdoutIsTerminal), Effect.flatMap(write));',
+  `${STDIO}export const program = Effect.tap(Stdio.Stdio, (service) => service.stdoutIsTerminal).pipe(Effect.flatMap(write));`,
+
+  `${STDIO}const writeOutput = (service: { readonly "stdout": () => ReturnType<Stdio.Stdio["stdout"]> }) => Stream.run(Stream.make("hello"), service.stdout());\nexport const program = Stdio.Stdio.use(writeOutput);`,
+  `${STDIO}const writeOutput = (service: Pick<Stdio.Stdio, "stdout">) => Stream.run(Stream.make("hello"), service.stdout());\nexport const program = Stdio.Stdio.use(writeOutput);`,
+  `${STDIO}export const program = Stdio.Stdio.use((io) => Stream.run(Stream.make("hello"), io.stdout()));`,
+  `${STDIO}export const program = Stdio.Stdio.use(({ stdin, stderr }) => Stream.run(stdin, stderr()));`,
+  `${STDIO}export const program = Effect.gen(function* () { const stdio = yield* Stdio.Stdio; yield* Stream.run(stdio.stdin, stdio.stdout()); });`,
+  `${STDIO}export const program = Effect.gen(function* () { const stdio = yield* Stdio.Stdio; return write(stdio); });`,
+  `${STDIO}export const program = Effect.gen(function* () { const { stdin, ...rest } = yield* Stdio.Stdio; return [stdin, rest]; });`,
+  `${STDIO}export const program = Effect.gen(function* () { return (yield* Stdio.Stdio).stdout(); });`,
+  `${STDIO}export const written = Effect.flatMap(Stdio.Stdio, write);`,
+  `${STDIO}export const provided = work.pipe(Effect.provideService(Stdio.Stdio, service));`,
+  `${STDIO}export const LIVE = Layer.succeed(Stdio.Stdio, service);`,
+  `${STDIO}export const Tag = Stdio.Stdio;`,
+  'import { Effect } from "effect"; import { Stdio } from "effect/Stdio"; export const program = Effect.gen(function* () { const stdio = yield* Stdio; return stdio.stderr(); });',
+];
+
+const under = (directory: string, files: Readonly<Record<string, string>>) =>
+  Object.fromEntries(
+    Object.entries(files).map(([file, source]) => [`${directory}/${file}`, source]),
+  );
+
+const samplesIn = (directory: string, samples: readonly string[]) =>
+  Object.fromEntries(samples.map((code, index) => [`${directory}/case-${index}.ts`, code]));
+
+const grant = (file: string, ...permissions: readonly string[]) => [file, { permissions }] as const;
+
+const isTerminalGrantDiagnostic = (line: string) =>
+  line.startsWith("error: [checker-queries] terminal/granted/") &&
+  line.includes(": stdio GrantNothingUses:");
+
+export const checkReportsUngrantedStdioAndConsoleUses = Task.make({
+  name: "Check reports Effect Stdio, configuration reads, and terminal and Console operations under their file grants",
+  run: Effect.gen(function* () {
+    const grantedTerminal = samplesIn("terminal/granted", TERMINAL_REFUSED);
+    const grantedConsole = samplesIn("node-console/granted", [
+      ...NODE_CONSOLE_NAMED,
+      ...NODE_CONSOLE_ALIASED,
+      ...NODE_CONSOLE_FORBIDDEN,
+    ]);
+    const grants = Object.fromEntries([
+      grant("typed/reads/console.ts", "writesToTheTerminal"),
+      grant("typed/writes/config-writes.ts", "readsConfig"),
+      grant("typed/allowed/config.ts", "readsConfig"),
+      grant("typed/allowed/console.ts", "writesToTheTerminal"),
+      ...READS_CONFIG_FILES.map((file) => grant(`typed/grants/${file}`, "readsConfig")),
+      ...WRITES_TO_THE_TERMINAL_FILES.map((file) =>
+        grant(`typed/grants/${file}`, "writesToTheTerminal"),
+      ),
+      grant("typed/grants/both.ts", "readsConfig", "writesToTheTerminal"),
+      ...Object.keys(grantedTerminal).map((file) => grant(file, "writesToTheTerminal")),
+      ...Object.keys(grantedConsole).map((file) => grant(file, "replacesTheConsole")),
+    ]);
+    const { status, tasks, diagnostics } = yield* checkOutput({
+      selectors: ["checker-queries", "oxlint"],
+      groupDiagnosticsByTask: true,
+      files: {
+        "package.json": { name: "checked", type: "module", exports: { "./*": "./*.ts" } },
+        "oxlint.config.ts": lintConfigSource(yield* encodeFixtureJson(grants)),
+        ...under("typed/reads", ARGUMENT_READS),
+        ...under("typed/writes", TERMINAL_WRITES),
+        ...under("typed/allowed", ALLOWED_USES),
+        ...under("typed/grants", GRANT_USES),
+        ...samplesIn("terminal/allowed", TERMINAL_ALLOWED),
+        ...samplesIn("terminal/refused", TERMINAL_REFUSED),
+        ...grantedTerminal,
+        ...samplesIn("node-console/plain", [
+          ...NODE_CONSOLE_TYPES,
+          ...NODE_CONSOLE_NAMED,
+          ...NODE_CONSOLE_FORBIDDEN,
+        ]),
+        ...grantedConsole,
+        ...samplesIn("stdio/allowed", STDIO_ALLOWED),
+        ...samplesIn("stdio/refused", STDIO_REFUSED),
       },
-      {
-        code: `${STDIO}const writeOutput = (service: Pick<Stdio.Stdio, "stdout">) => Stream.run(Stream.make("hello"), service.stdout());\nexport const program = Stdio.Stdio.use(writeOutput);`,
-        errors: [usedForMore("Stdio.Stdio")],
+    });
+    const output = {
+      status,
+      tasks,
+      terminalGrantDiagnostics: diagnostics.filter((line) => isTerminalGrantDiagnostic(line)),
+      diagnostics: diagnostics.filter(
+        (line) =>
+          (!isOxlintRuleDiagnostic(line) && !isTerminalGrantDiagnostic(line)) ||
+          (line.startsWith("error: [oxlint] terminal/") &&
+            line.includes("sshkeda(no-terminal-writes):")) ||
+          (line.startsWith("error: [oxlint] node-console/") &&
+            line.includes("sshkeda(no-node-console):")) ||
+          (line.startsWith("error: [oxlint] stdio/") &&
+            line.includes("sshkeda(no-stdio-service):")),
+      ),
+    };
+    expect(output).toEqual({
+      status: 1,
+      tasks: {
+        "check.ts": "failed",
+        "checker-queries": "failed",
+        oxlint: "failed",
+        "typescript-config": "passed",
+        "lint-config": "passed",
+        "start-directory": "passed",
       },
-      {
-        code: `${STDIO}export const program = Stdio.Stdio.use((io) => Stream.run(Stream.make("hello"), io.stdout()));`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      {
-        code: `${STDIO}export const program = Stdio.Stdio.use(({ stdin, stderr }) => Stream.run(stdin, stderr()));`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      {
-        code: `${STDIO}export const program = Effect.gen(function* () { const stdio = yield* Stdio.Stdio; yield* Stream.run(stdio.stdin, stdio.stdout()); });`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      {
-        code: `${STDIO}export const program = Effect.gen(function* () { const stdio = yield* Stdio.Stdio; return write(stdio); });`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      {
-        code: `${STDIO}export const program = Effect.gen(function* () { const { stdin, ...rest } = yield* Stdio.Stdio; return [stdin, rest]; });`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      {
-        code: `${STDIO}export const program = Effect.gen(function* () { return (yield* Stdio.Stdio).stdout(); });`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      {
-        code: `${STDIO}export const written = Effect.flatMap(Stdio.Stdio, write);`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      {
-        code: `${STDIO}export const provided = work.pipe(Effect.provideService(Stdio.Stdio, service));`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      {
-        code: `${STDIO}export const LIVE = Layer.succeed(Stdio.Stdio, service);`,
-        errors: [usedForMore("Stdio.Stdio")],
-      },
-      { code: `${STDIO}export const Tag = Stdio.Stdio;`, errors: [usedForMore("Stdio.Stdio")] },
-      {
-        code: 'import { Effect } from "effect"; import { Stdio } from "effect/Stdio"; export const program = Effect.gen(function* () { const stdio = yield* Stdio; return stdio.stderr(); });',
-        errors: [usedForMore("Stdio")],
-      },
-    ],
+      terminalGrantDiagnostics: [
+        "error: [checker-queries] terminal/granted/case-0.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-1.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-2.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-3.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-5.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-6.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-7.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-8.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-9.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-10.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-11.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-12.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] terminal/granted/case-13.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+      ],
+      diagnostics: [
+        "error: [checker-queries] stdio/allowed/case-2.ts:2:135: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] stdio/allowed/case-4.ts:2:56: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] stdio/allowed/case-6.ts:2:57: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] stdio/allowed/case-8.ts:2:69: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] stdio/allowed/case-9.ts:1:116: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] stdio/refused/case-1.ts:2:102: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] stdio/refused/case-13.ts:2:81: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] stdio/refused/case-14.ts:2:41: stdio StdioTerminalWriteWithoutGrant: Stdio.stderr writes to the terminal",
+        "error: [checker-queries] stdio/refused/case-15.ts:2:115: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] stdio/refused/case-18.ts:2:57: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] stdio/refused/case-2.ts:2:82: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] stdio/refused/case-23.ts:1:156: stdio StdioTerminalWriteWithoutGrant: Stdio.stderr writes to the terminal",
+        "error: [checker-queries] typed/reads/computed-key.ts:2:29: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/console.ts:4:17: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/constant-computed-key.ts:3:29: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/constant-key.ts:3:54: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/destructured.ts:2:29: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/direct.ts:4:17: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/element.ts:2:54: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/flat-mapped.ts:3:70: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/generic-key.ts:2:84: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/generic.ts:2:79: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/parameter.ts:2:54: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/quoted-key.ts:2:29: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/union.ts:2:97: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/used.ts:2:41: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/reads/yielded-destructured.ts:3:9: stdio StdioArgumentsReadWithoutGrant: Stdio.args reads configuration",
+        "error: [checker-queries] typed/writes/config-writes.ts:4:52: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] typed/writes/config-writes.ts:5:52: stdio StdioTerminalWriteWithoutGrant: Stdio.stderr writes to the terminal",
+        "error: [checker-queries] typed/writes/constant-key-writes.ts:3:51: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] typed/writes/direct-writes.ts:4:52: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] typed/writes/direct-writes.ts:5:52: stdio StdioTerminalWriteWithoutGrant: Stdio.stderr writes to the terminal",
+        "error: [checker-queries] typed/writes/element-writes.ts:2:49: stdio StdioTerminalWriteWithoutGrant: Stdio.stderr writes to the terminal",
+        "error: [checker-queries] typed/writes/generic-key-writes.ts:2:92: stdio StdioTerminalWriteWithoutGrant: Stdio.stderr writes to the terminal",
+        "error: [checker-queries] typed/writes/generic-key-writes.ts:2:92: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] typed/writes/used-writes.ts:2:41: stdio StdioTerminalWriteWithoutGrant: Stdio.stdout writes to the terminal",
+        "error: [checker-queries] typed/writes/config-writes.ts: stdio GrantNothingUses: this file is granted readsConfig, but uses nothing readsConfig allows",
+        "error: [checker-queries] typed/grants/platform.ts: stdio GrantNothingUses: this file is granted readsConfig, but uses nothing readsConfig allows",
+        "error: [checker-queries] typed/grants/typed-config.ts: stdio GrantNothingUses: this file is granted readsConfig, but uses nothing readsConfig allows",
+        "error: [checker-queries] typed/grants/worker-pipes.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [checker-queries] typed/grants/both.ts: stdio GrantNothingUses: this file is granted writesToTheTerminal, but uses nothing writesToTheTerminal allows",
+        "error: [oxlint] ToolExited: oxlint exited with code 1",
+        "error: [oxlint] node-console/granted/case-10.ts:1:27: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-11.ts:1:57: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-12.ts:1:27: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-13.ts:1:8: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-14.ts:1:30: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-15.ts:1:21: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-16.ts:1:22: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-17.ts:1:27: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-18.ts:1:27: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-19.ts:1:57: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-20.ts:1:27: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-21.ts:1:8: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-22.ts:1:30: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-23.ts:1:21: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-24.ts:1:22: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-25.ts:1:27: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-26.ts:1:27: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-27.ts:1:57: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-28.ts:1:27: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-29.ts:1:8: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-6.ts:1:30: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-7.ts:1:21: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-8.ts:1:22: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/granted/case-9.ts:1:27: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-10.ts:1:27: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-11.ts:1:57: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-12.ts:1:27: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-13.ts:1:8: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-14.ts:1:30: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-15.ts:1:21: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-16.ts:1:22: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-17.ts:1:27: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-18.ts:1:27: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-19.ts:1:57: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-20.ts:1:27: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-21.ts:1:8: sshkeda(no-node-console): console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-22.ts:1:30: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-23.ts:1:21: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-24.ts:1:22: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-25.ts:1:27: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-26.ts:1:27: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-27.ts:1:57: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-28.ts:1:27: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-29.ts:1:8: sshkeda(no-node-console): bun:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-3.ts:1:25: sshkeda(no-node-console): Console from node:console is used outside a file allowed replacesTheConsole",
+        "error: [oxlint] node-console/plain/case-4.ts:1:25: sshkeda(no-node-console): Console from console is used outside a file allowed replacesTheConsole",
+        "error: [oxlint] node-console/plain/case-5.ts:1:25: sshkeda(no-node-console): Console from bun:console is used outside a file allowed replacesTheConsole",
+        "error: [oxlint] node-console/plain/case-6.ts:1:30: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-7.ts:1:21: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-8.ts:1:22: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] node-console/plain/case-9.ts:1:27: sshkeda(no-node-console): node:console is imported in a way no file may. A file allowed replacesTheConsole may import only Console from node:console",
+        "error: [oxlint] stdio/refused/case-0.ts:2:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-1.ts:2:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-10.ts:2:35: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-11.ts:3:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-12.ts:3:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-13.ts:2:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-14.ts:2:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-15.ts:2:71: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-16.ts:2:71: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-17.ts:2:84: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-18.ts:2:65: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-19.ts:2:39: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-2.ts:2:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-20.ts:2:57: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-21.ts:2:35: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-22.ts:2:20: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-23.ts:1:142: sshkeda(no-stdio-service): Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-3.ts:2:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-4.ts:2:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-5.ts:1:75: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-6.ts:1:75: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-7.ts:1:112: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-8.ts:2:24: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] stdio/refused/case-9.ts:1:75: sshkeda(no-stdio-service): Stdio.Stdio is used for more than reading stdin, args or whether a stream is a terminal",
+        "error: [oxlint] terminal/granted/case-0.ts:1:35: sshkeda(no-terminal-writes): Console.log writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-1.ts:1:47: sshkeda(no-terminal-writes): Console.setConsole writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-10.ts:1:11: sshkeda(no-terminal-writes): Bun.stderr writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-11.ts:1:9: sshkeda(no-terminal-writes): process.stdout writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-12.ts:1:10: sshkeda(no-terminal-writes): stderr from node:process writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-13.ts:1:10: sshkeda(no-terminal-writes): stdout from bun writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-2.ts:1:44: sshkeda(no-terminal-writes): Console.setConsole writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-3.ts:1:39: sshkeda(no-terminal-writes): Console.log writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-4.ts:1:38: sshkeda(no-terminal-writes): Console.log writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-5.ts:1:51: sshkeda(no-terminal-writes): Console writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-6.ts:1:68: sshkeda(no-terminal-writes): Console writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-7.ts:1:1: sshkeda(no-terminal-writes): process.stdout writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-8.ts:1:1: sshkeda(no-terminal-writes): process.stderr writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/granted/case-9.ts:1:1: sshkeda(no-terminal-writes): Bun.stdout writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-0.ts:1:35: sshkeda(no-terminal-writes): Console.log writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-1.ts:1:47: sshkeda(no-terminal-writes): Console.setConsole writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-10.ts:1:11: sshkeda(no-terminal-writes): Bun.stderr writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-11.ts:1:9: sshkeda(no-terminal-writes): process.stdout writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-12.ts:1:10: sshkeda(no-terminal-writes): stderr from node:process writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-13.ts:1:10: sshkeda(no-terminal-writes): stdout from bun writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-2.ts:1:44: sshkeda(no-terminal-writes): Console.setConsole writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-3.ts:1:39: sshkeda(no-terminal-writes): Console.log writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-4.ts:1:38: sshkeda(no-terminal-writes): Console.log writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-5.ts:1:51: sshkeda(no-terminal-writes): Console writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-6.ts:1:68: sshkeda(no-terminal-writes): Console writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-7.ts:1:1: sshkeda(no-terminal-writes): process.stdout writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-8.ts:1:1: sshkeda(no-terminal-writes): process.stderr writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+        "error: [oxlint] terminal/refused/case-9.ts:1:1: sshkeda(no-terminal-writes): Bun.stdout writes to the terminal in a way no file may; write through the Effect Stdio service in a file allowed writesToTheTerminal",
+      ],
+    });
   }),
 });

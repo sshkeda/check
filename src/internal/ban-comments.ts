@@ -1,12 +1,10 @@
 import { defineRule } from "@oxlint/plugins";
 
-import { directivesAmong } from "../shared/lint-rule-messages-and-patterns.ts";
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+import { directivesAmong } from "../shared/find-directive-comments.ts";
 
 export const noComments = defineRule({
-  meta: {
-    type: "suggestion",
-    messages: { comment: "comment in code" },
-  },
+  meta: RULE_REGISTRY.comments.meta,
   create(context) {
     return {
       "Program:exit"() {

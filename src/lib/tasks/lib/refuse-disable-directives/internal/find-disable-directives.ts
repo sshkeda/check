@@ -1,49 +1,28 @@
-import { Array as Arrays, Effect, FileSystem, Path, Result } from "effect";
-import { parseSync } from "oxc-parser";
-import type { Comment } from "oxc-parser";
+import { Array as Arrays, Effect, Path, Result } from "effect";
 
 import { FORMAT_CONFIG_FILE } from "../../../../../shared/config-file-names.ts";
-import { directivesAmong as directiveCommentsAmong } from "../../../../../shared/lint-rule-messages-and-patterns.ts";
-import { lineNumbersIn, lineOfTheFirstLabel } from "../../../shared/count-the-line-of-an-offset.ts";
-import { scriptFiles } from "../../../shared/list-linted-files.ts";
-import { ownedFilesAmong } from "../../../shared/list-owned-files.ts";
-import { isFormatConfigTextRefusedIn } from "../../../shared/parse-config-files-that-import-from-check.ts";
+import { directivesAmong as directiveCommentsAmong } from "../../../../../shared/find-directive-comments.ts";
+import { SourceFileUnparsable } from "../../../../../shared/project-input-errors.ts";
+import { RULE_REGISTRY } from "../../../../rule-registry/index.ts";
+import { ProjectModel, readProjectSource } from "../../../shared/build-the-project-model.ts";
+import { lineOfTheFirstLabel } from "../../../shared/count-the-line-of-an-offset.ts";
+import { TYPESCRIPT_PROJECT_FILE } from "../../../shared/load-typescript-project.ts";
 import { quietViolations } from "../../../shared/print-failures-and-keep-detail-in-the-trace.ts";
-import { SourceFileUnparsable } from "../../../shared/project-config-and-tool-errors.ts";
-import { TYPESCRIPT_PROJECT_FILE } from "../../../shared/query-the-typescript-project.ts";
-import {
+
+const {
+  check: DIRECTIVES,
+  leadingSlashes: LEADING_SLASHES,
   DirectiveScanViolations,
   DisableDirective,
   SourceFileUnreadable,
-} from "./disable-directive-errors.ts";
+} = RULE_REGISTRY.directiveScan;
 
-const LEADING_SLASHES = /^\/+/u;
-
-const sourceTextOf = (file: string, directory: string) =>
+export const disableDirectivesIn = (file: string, directory = ".", sourceAt = readProjectSource) =>
   Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    return yield* fileSystem
-      .readFileString(path.isAbsolute(file) ? file : path.join(directory, file))
-      .pipe(Effect.mapError((error) => new SourceFileUnreadable({ file, reason: error.message })));
-  });
-
-const directivesAmong = (file: string, text: string, comments: readonly Comment[]) => {
-  const lineAt = lineNumbersIn(text);
-  return comments.map(
-    (comment) =>
-      new DisableDirective({
-        file,
-        line: lineAt(comment.start),
-        directive: comment.value.replace(LEADING_SLASHES, "").trim(),
-      }),
-  );
-};
-
-export const disableDirectivesIn = (file: string, directory = ".") =>
-  Effect.gen(function* () {
-    const text = yield* sourceTextOf(file, directory);
-    const parsed = parseSync(file, text);
+    const { text, parsed, lineAt } = yield* sourceAt(
+      path.isAbsolute(file) ? file : path.resolve(directory, file),
+    ).pipe(Effect.mapError((error) => new SourceFileUnreadable({ file, reason: error.message })));
     if (parsed.errors.length > 0) {
       return parsed.errors.map(
         (error) =>
@@ -54,18 +33,26 @@ export const disableDirectivesIn = (file: string, directory = ".") =>
           }),
       );
     }
-    return directivesAmong(file, text, directiveCommentsAmong(text, parsed.comments));
+    return directiveCommentsAmong(text, parsed.comments).map(
+      (comment) =>
+        new DisableDirective({
+          file,
+          line: lineAt(comment.start),
+          directive: comment.value.replace(LEADING_SLASHES, "").trim(),
+        }),
+    );
   });
 
 export const findDisableDirectivesInLintedFilesOf = (directory: string) =>
   Effect.gen(function* () {
     const path = yield* Path.Path;
-    const isFormatConfigRefused = yield* isFormatConfigTextRefusedIn(directory);
-    const scripts = yield* scriptFiles(path.join(directory, TYPESCRIPT_PROJECT_FILE));
-    const owned = yield* ownedFilesAmong(directory, scripts);
+    const project = yield* ProjectModel;
+    const { textRefused: isFormatConfigRefused } = yield* project.formatConfigIn(directory);
+    const scripts = yield* project.lintedFilesFor(path.join(directory, TYPESCRIPT_PROJECT_FILE));
+    const owned = yield* project.ownedFilesAmong(directory, scripts);
     const files = owned.filter((file) => !isFormatConfigRefused || file !== FORMAT_CONFIG_FILE);
     const scans = yield* Effect.forEach(
-      files.map((file) => disableDirectivesIn(file, directory)),
+      files.map((file) => disableDirectivesIn(file, directory, project.sourceAt)),
       (scan) =>
         scan.pipe(
           Effect.map(Result.succeed),
@@ -80,4 +67,4 @@ export const findDisableDirectivesInLintedFilesOf = (directory: string) =>
     if (violations.length > 0) {
       return yield* new DirectiveScanViolations({ violations });
     }
-  }).pipe(quietViolations("directives"));
+  }).pipe(quietViolations(DIRECTIVES));

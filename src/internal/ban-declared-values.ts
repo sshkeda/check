@@ -1,7 +1,9 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree } from "@oxlint/plugins";
 
-const DECLARATION_FILE = /\.d(?:\.[^./]+)?\.[cm]?ts$/u;
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
+
+const { DECLARATION_FILE } = RULE_REGISTRY.declaredValues.patterns;
 
 const isInsideAnAmbientBlock = (node: ESTree.Node): boolean => {
   const { parent } = node;
@@ -27,12 +29,7 @@ const bindingNames = (declaration: ESTree.VariableDeclaration) =>
     .join(", ");
 
 export const noDeclaredValues = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      declaredValue: "{{name}} is declared without an implementation",
-    },
-  },
+  meta: RULE_REGISTRY.declaredValues.meta,
   create(context) {
     const isDeclarationFile = DECLARATION_FILE.test(context.filename);
     const isAmbient = (node: ESTree.Node, declared: boolean | undefined) =>

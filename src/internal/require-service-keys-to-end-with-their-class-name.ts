@@ -1,6 +1,7 @@
 import { defineRule } from "@oxlint/plugins";
 import type { ESTree, SourceCode } from "@oxlint/plugins";
 
+import { RULE_REGISTRY } from "../lib/rule-registry/index.ts";
 import { serviceFactoryOf } from "./match-effect-service-factories.ts";
 import { constantValue } from "./resolve-what-an-expression-imports.ts";
 
@@ -27,13 +28,7 @@ const staticKeySuffix = (expression: ESTree.Node | undefined): string | undefine
 };
 
 export const noMismatchedServiceKeys = defineRule({
-  meta: {
-    type: "problem",
-    messages: {
-      key: "the service key ends with {{suffix}}, not {{className}}",
-      unknownKey: "the service key of {{className}} has no static last segment",
-    },
-  },
+  meta: RULE_REGISTRY.mismatchedServiceKeys.meta,
   create(context) {
     const checkClass = (declaration: ESTree.Node) => {
       const isClassDeclarationOrExpression =
